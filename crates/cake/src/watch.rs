@@ -39,7 +39,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -113,12 +112,38 @@ pub struct Outcome {
     pub stand: Option<crate::standing::Outcome>,
 }
 
+/// Variables a cake this watch starts gets back: where the account's state lives and the stand-ins
+/// and targets this watch was started with. No token, no `GIT_*`, no `PATH`.
+const WATCH_PASS: &[&str] = &[
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY",
+];
+
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
     run_env(dir, prog, args, &[])
 }
 
+/// [`run`] of the pinned git for a call that reaches `origin` (fetch, push, ls-remote): the
+/// transport git, named by the caller.
+fn run_remote(dir: &Path, args: &[&str]) -> Result<String> {
+    finish(cake_core::pinned_tools::account_transport_git()?, dir, "git", args, &[])
+}
+
 fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
-    let o = Command::new(prog)
+    // `git` is the pinned local git (a call that reaches a remote goes through `run_remote`); anything else is this
+    // cake run again (`cake_self_or_stand_in`: the stand-in named is honoured in test builds only),
+    // given WATCH_PASS back
+    let cmd = if prog == "git" {
+        cake_core::pinned_tools::account_git()?
+    } else {
+        cake_core::pinned_tools::cake_self_or_stand_in(prog, WATCH_PASS)?
+    };
+    finish(cmd, dir, prog, args, env)
+}
+
+fn finish(mut cmd: std::process::Command, dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+    let o = cmd
         .current_dir(dir)
         .args(args)
         .envs(env.iter().copied())
@@ -137,9 +162,8 @@ fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Resu
 /// The slice branches (stack/*, pr/*, cake/*) on `origin` and their heads, read once before a
 /// pass bakes: the lease each push holds. Read at push time, a lease covers nothing.
 pub(crate) fn slice_heads(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let out = run(
+    let out = run_remote(
         dir,
-        "git",
         &[
             "ls-remote",
             "origin",
@@ -369,7 +393,7 @@ fn one(cake: &str, w: &Wip, targets: &Path, state: &Path, land: bool) -> Result<
 /// own checks still hold.
 fn stale_stand(c: &Path, b: &str) -> Result<Option<String>> {
     let full = format!("refs/heads/{b}");
-    let now = run(c, "git", &["ls-remote", "origin", &full])?
+    let now = run_remote(c, &["ls-remote", "origin", &full])?
         .lines()
         .find_map(|l| {
             let (sha, r) = l.split_once('\t')?;
@@ -389,12 +413,15 @@ fn stale_stand(c: &Path, b: &str) -> Result<Option<String>> {
         return Ok(None);
     };
     let ancestor = |x: &str, y: &str| {
-        Command::new("git")
-            .arg("-C")
-            .arg(c)
-            .args(["merge-base", "--is-ancestor", x, y])
-            .stderr(std::process::Stdio::null())
-            .status()
+        cake_core::pinned_tools::account_git()
+            .and_then(|mut g| {
+                g.arg("-C")
+                    .arg(c)
+                    .args(["merge-base", "--is-ancestor", x, y])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map_err(Into::into)
+            })
             .is_ok_and(|s| s.success())
     };
     if now != seen {
@@ -444,7 +471,7 @@ fn serve_pass(
     // is shared with the standing fetch, the box fetch and anyone's own `git fetch`, and whichever
     // ran last owns FETCH_HEAD, so a fetch beside this pass could hand it another branch's commit.
     let seen = format!("refs/cake/watch/{}", w.branch);
-    run(c, "git", &["fetch", "-q", "origin", &format!("+refs/heads/{}:{seen}", w.branch)])?;
+    run_remote(c, &cake_core::git_guard::fetch(&["-q", "origin", &format!("+refs/heads/{}:{seen}", w.branch)]))?;
     let head = run(c, "git", &["rev-parse", "--verify", "-q", &format!("{seen}^{{commit}}")])?
         .trim()
         .to_string();
@@ -463,7 +490,7 @@ fn serve_pass(
     let text = std::fs::read_to_string(&plan)?;
     let cut = cake_core::cut::Cut::load(&text)?;
     let trunk = cut.trunk().to_string();
-    run(c, "git", &["fetch", "-q", "origin", &trunk])?;
+    run_remote(c, &cake_core::git_guard::fetch(&["-q", "origin", &trunk]))?;
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
     let common = [
@@ -499,7 +526,7 @@ fn serve_pass(
         ]))?;
     }
     // a slice whose number changed keeps its branch, and so its PR
-    let refs = run(c, "git", &["ls-remote", "--heads", "origin"])?;
+    let refs = run_remote(c, &["ls-remote", "--heads", "origin"])?;
     let branches: Vec<String> = refs
         .lines()
         .filter_map(|l| l.split_once("refs/heads/").map(|(_, b)| b.to_string()))
@@ -539,7 +566,7 @@ fn serve_pass(
     let mut bake = vec!["bake", "--apply", "--json"];
     if w.no_gate {
         if !gate_cmds.is_empty() {
-            eprintln!("{}: --no-gate: the gate and checks are skipped", w.branch);
+            cake_core::redacted_eprintln!("{}: --no-gate: the gate and checks are skipped", w.branch);
         }
     } else if !gate_cmds.is_empty() {
         bake.extend(["--gate-cmd", &gate_cmds]);
@@ -563,7 +590,7 @@ fn serve_pass(
         }
         // absent then: the push must not find one now
         let lease = leases.get(branch).map(String::as_str).unwrap_or("");
-        let push = cake_core::trunk::push_args(
+        let push = cake_core::trunk::named_push_args(
             "watch",
             &cake_core::trunk::Push {
                 remote: "origin",
@@ -573,7 +600,7 @@ fn serve_pass(
             },
             &trunks,
         )?;
-        run(c, "git", &push.iter().map(String::as_str).collect::<Vec<_>>())?;
+        run_remote(c, &push.iter().map(String::as_str).collect::<Vec<_>>())?;
     }
     // 6. serve; then, asked to, land what is ready. The slice-to-cycle map (`intents.json` in the
     // cake's directory, else `cake/live/intents.json` in the wip being served) gives each slice its

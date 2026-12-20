@@ -630,10 +630,12 @@ pub fn counter_and_steps(
             };
             let all = &p["all"];
             let commits = all["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let unsigned = commits.is_empty()
+            // GitHub's word (`signature.isValid`), and only ever to count a pull request as one
+            // its own required-signatures rule blocks: never shown or used as signed by Bobby
+            let github_reports_unsigned = commits.is_empty()
                 || all["totalCount"].as_u64().unwrap_or(0) > commits.len() as u64
                 || commits.iter().any(|c| c["commit"]["signature"]["isValid"] != true);
-            if by_state(p, default) == Some(Step::Merge) && signed_only && unsigned {
+            if by_state(p, default) == Some(Step::Merge) && signed_only && github_reports_unsigned {
                 numbers.push(number);
             }
             let Some(step) = next_step(p, default) else {

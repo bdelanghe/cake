@@ -18,7 +18,61 @@ pub(crate) fn git(
     envs: &[(&str, &str)],
     stdin: Option<&str>,
 ) -> Result<String> {
-    let out = git_bytes(repo, args, envs, stdin.map(str::as_bytes))?;
+    git_by(Git::Caller, repo, args, envs, stdin)
+}
+
+/// Which git a call runs.
+/// - `Caller`: git from the caller's PATH, under the caller's environment and configuration.
+///   Every verb but `cake land` still runs this way; the #440 stack seals them.
+/// - `Sealed`: the pinned git, sealed (`pinned_tools::sealed_git`, HOME `/`). The caller's
+///   environment, system and global configuration, and replace refs play no part. `cake land`'s
+///   restack (`reparent_onto`, `sealed_rev`) runs this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Git {
+    Caller,
+    Sealed,
+}
+
+/// Set once by `cake land` (main.rs, before anything else runs): from then on every git call
+/// this module makes in the process, and every [`git_command`], is the pinned git, sealed. It is
+/// never unset. Other verbs leave it alone, and their git stays the caller's (the #440 stack).
+static SEAL_EVERY_CALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make every git call of this process sealed (see `SEAL_EVERY_CALL`). `cake land` calls it.
+pub fn seal_every_call() {
+    SEAL_EVERY_CALL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A git command for a caller outside this module: the pinned git, sealed, once
+/// [`seal_every_call`] ran, else the caller's git.
+pub fn git_command() -> Result<Command> {
+    command(Git::Caller)
+}
+
+fn command(g: Git) -> Result<Command> {
+    let sealed = g == Git::Sealed || SEAL_EVERY_CALL.load(std::sync::atomic::Ordering::SeqCst);
+    Ok(if sealed {
+        let mut c = crate::pinned_tools::sealed_git(Path::new("/"))?;
+        // over the repository's own configuration: no hooks, fsmonitor, attributes file or
+        // signing key command, and only https or the pinned ssh (crate::git_guard)
+        c.args(crate::git_guard::args(crate::git_guard::Reach::Remote)?)
+            .stdin(std::process::Stdio::null());
+        c
+    } else {
+        // the pinned git, sealed too, but under the account's own home. It reads no system or
+        // global configuration; the commits made through here carry their identity in envs.
+        crate::pinned_tools::account_git()?
+    })
+}
+
+fn git_by(
+    g: Git,
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&str>,
+) -> Result<String> {
+    let out = git_bytes_by(g, repo, args, envs, stdin.map(str::as_bytes))?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -93,9 +147,19 @@ pub(crate) fn git_bytes(
     envs: &[(&str, &str)],
     stdin: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
+    git_bytes_by(Git::Caller, repo, args, envs, stdin)
+}
+
+fn git_bytes_by(
+    g: Git,
+    repo: &Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut c = Command::new("git");
+    let mut c = command(g)?;
     c.arg("-C")
         .arg(repo)
         .args(args)
@@ -126,8 +190,8 @@ pub(crate) fn git_bytes(
     if !o.status.success() {
         bail!(
             "git {}: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&o.stderr)
+            crate::seal::redact(&args.join(" ")),
+            crate::seal::redact(&String::from_utf8_lossy(&o.stderr))
         );
     }
     if let Some(fed) = fed {
@@ -153,8 +217,17 @@ pub fn git_common_dir(repo: &Path) -> Result<std::path::PathBuf> {
 
 /// The commit id a ref resolves to.
 pub fn rev(repo: &Path, r: &str) -> Result<String> {
+    rev_by(Git::Caller, repo, r)
+}
+
+/// [`rev`] by the pinned git, sealed (`cake land`'s restack).
+pub fn sealed_rev(repo: &Path, r: &str) -> Result<String> {
+    rev_by(Git::Sealed, repo, r)
+}
+
+fn rev_by(g: Git, repo: &Path, r: &str) -> Result<String> {
     Ok(
-        git(repo, &["rev-parse", &format!("{r}^{{commit}}")], &[], None)?
+        git_by(g, repo, &["rev-parse", &format!("{r}^{{commit}}")], &[], None)?
             .trim()
             .to_string(),
     )
@@ -167,7 +240,12 @@ pub fn is_ancestor(repo: &Path, a: &str, b: &str) -> bool {
 
 /// The tree `r` names, or `None` when `r` does not resolve (a branch that is not there).
 pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
-    git(
+    tree_of_by(Git::Caller, repo, r)
+}
+
+fn tree_of_by(g: Git, repo: &Path, r: &str) -> Option<String> {
+    git_by(
+        g,
         repo,
         &["rev-parse", "--verify", "-q", &format!("{r}^{{tree}}")],
         &[],
@@ -186,20 +264,23 @@ pub fn tree_of(repo: &Path, r: &str) -> Option<String> {
 /// the parent as base: other plans landed in between). `None` when `head` is a merge, already on
 /// `onto`, or that replay conflicts (the author's rebase).
 pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<String>> {
-    let parents = git(repo, &["rev-list", "--parents", "-n1", head], &[], None)?;
+    // the pinned git, sealed, for every call: `cake land`'s restack pushes what this makes
+    let g = Git::Sealed;
+    let parents = git_by(g, repo, &["rev-list", "--parents", "-n1", head], &[], None)?;
     let ids: Vec<&str> = parents.split_whitespace().collect();
     let [_, parent] = ids[..] else {
         return Ok(None);
     };
-    let onto_id = rev(repo, onto)?;
+    let onto_id = rev_by(g, repo, onto)?;
     if parent == onto_id {
         return Ok(None);
     }
-    let tree = if tree_of(repo, parent) == tree_of(repo, &onto_id) {
-        tree_of(repo, head).context("head has no tree")?
+    let tree = if tree_of_by(g, repo, parent) == tree_of_by(g, repo, &onto_id) {
+        tree_of_by(g, repo, head).context("head has no tree")?
     } else {
         let base = format!("--merge-base={parent}");
-        match git(
+        match git_by(
+            g,
             repo,
             &[
                 "merge-tree",
@@ -217,7 +298,8 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
         }
     };
     let field = |f: &str| -> Result<String> {
-        Ok(git(
+        Ok(git_by(
+            g,
             repo,
             &["log", "-1", &format!("--format={f}"), head],
             &[],
@@ -234,13 +316,14 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
         field("%ce")?,
         field("%cI")?,
     );
-    if !conflict_markers(repo, &onto_id, &tree)?.is_empty() {
+    if !conflict_markers_by(g, repo, &onto_id, &tree)?.is_empty() {
         return Ok(None);
     }
     // the message exactly as stored (after the header's blank line)
-    let raw = git(repo, &["cat-file", "commit", head], &[], None)?;
+    let raw = git_by(g, repo, &["cat-file", "commit", head], &[], None)?;
     let msg = raw.split_once("\n\n").map_or("", |(_, m)| m).to_string();
-    let new = git(
+    let new = git_by(
+        g,
         repo,
         &["commit-tree", &tree, "-p", &onto_id, "-F", "-"],
         &[
@@ -260,7 +343,12 @@ pub fn reparent_onto(repo: &Path, onto: &str, head: &str) -> Result<Option<Strin
 /// `path: line`. A replay or rebase that kept `<<<<<<<`/`=======`/`>>>>>>>` must never be baked
 /// or pushed (home main carried three in tests/tier0-exceptions.txt, 2026-10-29).
 pub fn conflict_markers(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    let d = git(
+    conflict_markers_by(Git::Caller, repo, from, to)
+}
+
+fn conflict_markers_by(g: Git, repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let d = git_by(
+        g,
         repo,
         &[
             "diff",

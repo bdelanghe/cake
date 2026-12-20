@@ -4,12 +4,16 @@
 //! `carry_out_stand`). It reads; it sends nothing.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 
+/// The pinned git in `repo`, sealed (`cake_core::pinned_tools::sealed_git`): none of the caller's
+/// environment, no system or global configuration, no replacement objects.
 fn git(repo: &Path, args: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(args).output()?;
+    // the repository's own configuration checked first, `git_guard::args` over it
+    let o = cake_core::git_guard::checked_git(repo, &crate::cli::account_home()?)?
+        .args(args)
+        .output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -120,7 +124,9 @@ mod tests {
         let test = Fixture::new(|fake, sha| {
             fake.set_ref(REPO, "refs/heads/branch/with#hash", sha);
         });
-        let refs = RemoteRefs::new("origin", &test.github, |args| super::git(test.path(), args));
+        // The fixture sets `core.sshCommand` so no transport can run, which cake's own checked git
+        // refuses; the remote's url is read by the test's git, and every ref comes over REST.
+        let refs = RemoteRefs::new("origin", &test.github, |args| Ok(test.git(args)));
         assert_eq!(trunk_tip(&refs, "branch/with#hash").unwrap(), test.sha);
         let missing = trunk_tip(&refs, "missing").unwrap_err();
         assert!(

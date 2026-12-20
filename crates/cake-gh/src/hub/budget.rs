@@ -420,7 +420,7 @@ impl Limits {
     /// thread of its own, never waited for by a request: `--`, then the pool's name, remaining
     /// and reset, with no token variable in its environment, stopped after [`HOOK_TIMEOUT`].
     pub fn announce(&self, p: &Pool) {
-        eprintln!("cake hub: {}", reserve_message(p));
+        cake_core::redacted_eprintln!("cake hub: {}", reserve_message(p));
         let Some(cmd) = self.on_reserve.clone() else {
             return;
         };
@@ -429,7 +429,18 @@ impl Limits {
             let Some((program, lead)) = cmd.split_first() else {
                 return;
             };
-            let mut c = std::process::Command::new(program);
+            // Caller-named by design (`--on-reserve CMD`). Passed back in: PATH, HOME, TMPDIR,
+            // LANG, LC_ALL. No token variable and nothing else of the hub's environment.
+            let mut c = match cake_core::pinned_tools::caller_program(
+                program,
+                &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"],
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    cake_core::redacted_eprintln!("cake hub: --on-reserve {program} could not run: {e}");
+                    return;
+                }
+            };
             // `--` first: a pool name can never be read as an option
             c.args(lead).arg("--").args(&args).stdin(Stdio::null()).stdout(Stdio::null());
             for (name, _) in std::env::vars_os() {
@@ -440,7 +451,7 @@ impl Limits {
             let mut child = match c.spawn() {
                 Ok(child) => child,
                 Err(e) => {
-                    eprintln!("cake hub: --on-reserve {program} could not run: {e}");
+                    cake_core::redacted_eprintln!("cake hub: --on-reserve {program} could not run: {e}");
                     return;
                 }
             };
@@ -449,21 +460,21 @@ impl Limits {
                 match child.try_wait() {
                     Ok(Some(s)) if s.success() => return,
                     Ok(Some(s)) => {
-                        eprintln!("cake hub: --on-reserve {program}: {s}");
+                        cake_core::redacted_eprintln!("cake hub: --on-reserve {program}: {s}");
                         return;
                     }
                     Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
                     Ok(None) => {
                         let _ = child.kill();
                         let _ = child.wait();
-                        eprintln!(
+                        cake_core::redacted_eprintln!(
                             "cake hub: --on-reserve {program} ran longer than {} seconds and was stopped",
                             HOOK_TIMEOUT.as_secs()
                         );
                         return;
                     }
                     Err(e) => {
-                        eprintln!("cake hub: --on-reserve {program} could not be waited for: {e}");
+                        cake_core::redacted_eprintln!("cake hub: --on-reserve {program} could not be waited for: {e}");
                         return;
                     }
                 }

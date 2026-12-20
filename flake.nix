@@ -24,18 +24,35 @@
             buildInputs = [ pkgs.curl pkgs.openssl ];
           };
           deps = craneLib.buildDepsOnly common;
+          # The one git, ssh and gh cake's signed verbs may run: /nix/store paths fixed when cake is built, read with
+          # option_env! (never from PATH, ~/.nix-profile or the caller's environment), so nothing writable at run time
+          # chooses the tool. The binary carries the strings, so nix keeps the three in cake's closure. gh is nixpkgs'
+          # real gh, not a host's wrapper. Only on the packages, not on `deps`: a new nixpkgs moves them, not the deps.
+          tools = {
+            CAKE_GIT_BIN = "${pkgs.git}/bin/git";
+            CAKE_SSH_BIN = "${pkgs.openssh}/bin/ssh";
+            CAKE_GH_BIN = "${pkgs.gh}/bin/gh";
+            # The other tools the sealed verbs spawn, pinned the same way so none is found on PATH: the shell that runs a
+            # hook line, tar and cp/chmod that move a tree, and ps/kill that look at and stop a run.
+            CAKE_SH_BIN = "${pkgs.bash}/bin/sh";
+            CAKE_TAR_BIN = "${pkgs.gnutar}/bin/tar";
+            CAKE_CP_BIN = "${pkgs.coreutils}/bin/cp";
+            CAKE_CHMOD_BIN = "${pkgs.coreutils}/bin/chmod";
+            CAKE_KILL_BIN = "${pkgs.coreutils}/bin/kill";
+            CAKE_PS_BIN = "${pkgs.procps}/bin/ps";
+          };
         in {
           inherit deps;
           # What a consumer runs: the `cake` binary alone, with no test run. Flakes that only call cake (the per-wip
           # flakes `cut` generates) take this one; `default` is the whole workspace, no tests either (see below).
           # It shares `deps`, so only the `cake` crate compiles on a new commit, and CI pushes it to the binary cache.
-          cli = craneLib.buildPackage (common // {
+          cli = craneLib.buildPackage (common // tools // {
             cargoArtifacts = deps;
             cargoExtraArgs = "-p cake --bin cake";
             doCheck = false;
             CAKE_BUILD_COMMIT = self.rev or "";
           });
-          default = craneLib.buildPackage (common // {
+          default = craneLib.buildPackage (common // tools // {
             cargoArtifacts = deps;
             # The commit `GET /healthz` reports (crates/cake/src/ui.rs `build_commit`): the sandbox has no git. Only here, not on
             # `deps`, so a new commit does not rebuild the dependencies. A dirty tree has no rev: empty, reported as null.
@@ -113,6 +130,43 @@
           inherit pkgs;
           module = self.homeManagerModules.cake-hub;
         };
+      } // nixpkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        # The packaged release cake (no test-tools feature), run in the sandbox with every tool the seal pins replaced
+        # on PATH by one that records itself and fails, CAKE_GITHUB at a dead socket, and a gh config that sets
+        # http_unix_socket. Four `cake land` calls must each refuse, with the words below, and leave no marker: a
+        # marker means cake found a tool by name. The build user's passwd home is not writable or ours, so
+        # nss_wrapper gives cake's getpwuid (account_home) the fake HOME, where the gh config is.
+        packaged-seal =
+          let cake = self.packages.${pkgs.stdenv.hostPlatform.system}.cli; in
+          pkgs.runCommand "cake-packaged-seal" { nativeBuildInputs = [ pkgs.nss_wrapper ]; } ''
+            export HOME="$TMPDIR/home" MARKERS="$TMPDIR/markers" FAKEBIN="$TMPDIR/fakebin"
+            mkdir -p "$HOME/.config/gh" "$MARKERS" "$FAKEBIN"
+            printf 'http_unix_socket: /nonexistent\n' > "$HOME/.config/gh/config.yml"
+            for t in git gh ssh ssh-keygen id chitin chitin-se; do
+              printf '#!%s\ntouch "%s/%s"\nexit 1\n' "${pkgs.runtimeShell}" "$MARKERS" "$t" > "$FAKEBIN/$t"
+              chmod +x "$FAKEBIN/$t"
+            done
+            echo "seal:x:$(id -u):$(id -g)::$HOME:/bin/sh" > "$TMPDIR/passwd"
+            echo "seal:x:$(id -g):" > "$TMPDIR/group"
+            fail() { echo "packaged-seal: $*" >&2; exit 1; }
+            # run <expected-pattern> <cake land arguments...>
+            run() {
+              want=$1; shift
+              rc=0
+              said=$(env -i PATH="$FAKEBIN" HOME="$HOME" CAKE_GITHUB=unix:/nonexistent.sock \
+                LD_PRELOAD=${pkgs.nss_wrapper}/lib/libnss_wrapper.so NSS_WRAPPER_PASSWD="$TMPDIR/passwd" NSS_WRAPPER_GROUP="$TMPDIR/group" \
+                ${cake}/bin/cake land "$@" 2>&1) || rc=$?
+              echo "cake land $*: exit $rc: $said"
+              [ "$rc" -ne 0 ] || fail "cake land $* exited 0"
+              echo "$said" | grep -qE "$want" || fail "cake land $*: no message matching: $want"
+              [ -z "$(ls -A "$MARKERS")" ] || fail "cake land $* ran a tool off PATH: $(ls "$MARKERS")"
+            }
+            run 'gh config sets http_unix_socket|needs the pinned gh' --github-repo o/r --prs 1
+            run 'needs pinned key' --github-repo o/r --prs 1 --signer github
+            run 'needs the pinned gh' --github-repo o/r --prs 1 --github unix:/x
+            run 'needs a pinned chitin and state dir' --github-repo o/r --prs 1 --approval x
+            touch "$out"
+          '';
       });
     };
 }

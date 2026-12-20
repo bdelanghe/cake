@@ -291,6 +291,7 @@ dependencies = [
  "ast-grep-core",
  "gix",
  "gix-pack",
+ "libc",
  "pulldown-cmark",
  "regex",
  "serde",

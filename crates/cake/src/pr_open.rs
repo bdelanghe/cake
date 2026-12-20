@@ -17,7 +17,6 @@
 //!   request it would make.
 
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -52,7 +51,16 @@ pub struct Outcome {
 }
 
 fn git(repo: &Path, a: &[&str]) -> Result<String> {
-    let o = Command::new("git").arg("-C").arg(repo).args(a).output()?;
+    run_git(cake_core::pinned_tools::account_git()?, repo, a)
+}
+
+/// [`git`] for a call that reaches the remote (fetch, push, ls-remote): the transport git.
+fn git_remote(repo: &Path, a: &[&str]) -> Result<String> {
+    run_git(cake_core::pinned_tools::account_transport_git()?, repo, a)
+}
+
+fn run_git(mut cmd: std::process::Command, repo: &Path, a: &[&str]) -> Result<String> {
+    let o = cmd.arg("-C").arg(repo).args(a).output()?;
     if !o.status.success() {
         bail!(
             "git {}: {}",
@@ -126,7 +134,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse("pr open", o.head, &trunks)?;
-    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git(o.repo, args));
+    let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git_remote(o.repo, args));
     if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
@@ -140,11 +148,12 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         Some(there) if there == local => None,
         lease => {
             if let Some(there) = lease {
-                let ff = Command::new("git")
-                    .arg("-C")
-                    .arg(o.repo)
-                    .args(["merge-base", "--is-ancestor", there, &local])
-                    .status()?;
+                let ff = cake_core::seal::status_redacted(
+                    cake_core::pinned_tools::account_git()?
+                        .arg("-C")
+                        .arg(o.repo)
+                        .args(["merge-base", "--is-ancestor", there, &local]),
+                )?;
                 if !ff.success() {
                     bail!(
                         "{}'s {} is at {there}, and the local {} is not a fast-forward of it (fetch it and build on it); nothing was sent",
@@ -154,7 +163,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
                     );
                 }
             }
-            Some(cake_core::trunk::push_args(
+            Some(cake_core::trunk::named_push_args(
                 "pr open",
                 &cake_core::trunk::Push {
                     remote: o.remote,
@@ -195,7 +204,7 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     if let Some(a) = &push {
         let args: Vec<&str> = a.iter().map(String::as_str).collect();
-        git(o.repo, &args)?;
+        git_remote(o.repo, &args)?;
         if refs.branch(o.head)?.as_deref() != Some(local.as_str()) {
             bail!(
                 "{} does not hold {local} on {} after the push; no pull request was opened",

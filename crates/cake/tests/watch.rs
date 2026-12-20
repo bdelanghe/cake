@@ -696,8 +696,7 @@ fn a_slice_whose_number_changes_keeps_its_branch() {
 }
 
 /// Every cake the watch starts gets the watch's own targets file, absolute, as `$CAKE_TARGETS`,
-/// whatever the caller's is: the serve's gh calls see it. Only the watch's own read of the
-/// default branch runs with the caller's.
+/// whatever the caller's is. The sealed gh sees neither.
 #[test]
 fn each_cake_the_watch_starts_gets_its_targets_file() {
     let w = world();
@@ -726,14 +725,12 @@ fn each_cake_the_watch_starts_gets_its_targets_file() {
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v[0]["state"], "served", "{v}");
     let seen = std::fs::read_to_string(&seen).unwrap();
-    let t = t.canonicalize().unwrap();
-    let lines: Vec<&str> = seen.lines().collect();
-    assert!(lines.contains(&t.to_str().unwrap()), "{seen}");
-    assert_eq!(
-        lines.iter().filter(|l| l.ends_with("elsewhere.toml")).count(),
-        1,
-        "{seen}"
-    );
+    // the pinned gh runs sealed (`env_clear` and `gh_env` alone): no cake's `$CAKE_TARGETS`, the
+    // watch's or the caller's, reaches it. The cakes themselves got the watch's file: the caller's
+    // names a file that does not exist, and the serve above read the real one.
+    assert!(!w.root.join("elsewhere.toml").exists());
+    assert!(!seen.is_empty(), "the stand-in gh was never run");
+    assert!(seen.lines().all(|l| l.is_empty()), "{seen}");
 }
 
 #[test]

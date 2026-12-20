@@ -12,12 +12,21 @@
 //! else signs), delete a branch, or touch the user's checkout (it works in its own bare clone,
 //! `<state>/clone`).
 //!
+//! Whose signature a commit carries is cake's own finding, never GitHub's: a head counts as
+//! signed (and is not signed again) only when `cake_core::signed_by` verifies, on the commit
+//! object in the clone, that Bobby's key compiled into cake signed it (approvers.rs), and every
+//! commit `--signer git` makes must verify the same way before it is pushed. GitHub's
+//! `verified` is still read, and can only refuse: its rules require a verified commit to merge.
+//!
 //! `--signer github` is the one other way: GitHub makes the commit itself (GraphQL
 //! `createCommitOnBranch`, on a scratch branch at the trunk's tip) and signs it as the account gh
 //! acts as, so no key is used at all. It signs only pull requests that account opened, and never a
 //! change under `.github/` or one GitHub cannot make exactly (a new executable, a mode change, a
-//! link): those stop, for `--signer git`. The commit's tree must be the one built here, or nothing
-//! is pushed.
+//! link): those stop, for `--signer git`. The commit's tree and its one parent, read from its own
+//! rehashed bytes, must be the ones asked for, or nothing is pushed. Such a commit is never
+//! counted as signed by Bobby: it is GitHub's web-flow signature, which `cake_core::signed_by`
+//! refuses, so it passes nothing that requires his key (`cake verify-signed`, `cake signed-serve`'s
+//! push gate). It stands only where GitHub's own rule is the one signature asked for.
 //!
 //! The decisions are plain functions over values (the queue, [`standing`], [`stacked_base`],
 //! [`Watch`], [`mergeable`], the output lines); the effects (git, GitHub, the state directory)
@@ -47,7 +56,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use cake_core::trunk;
+use cake_core::{signed_by, trunk};
 use cake_gh::land::Run;
 
 use crate::runs::{self, Recorder};
@@ -72,6 +81,155 @@ pub enum Signer {
     Git,
     /// GitHub, as the account gh acts as: GraphQL `createCommitOnBranch`
     GitHub,
+}
+
+/// `--signer github` has GitHub sign as the account gh acts as: that is never Bobby's pinned key,
+/// and GitHub's `verified` is never counted as his signature. So where the push policy (the
+/// compiled `policy/push.toml`) requires a signature for the repository, by its name or by the
+/// remote's URL, it is refused, naming the rule.
+pub fn github_signer_allowed(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    url: &str,
+) -> Result<()> {
+    if let Some(r) = policy.required_for(repo).or_else(|| policy.required_in_url(url)) {
+        bail!(
+            "{repo}: {}, and --signer github has GitHub sign as the account gh acts as, never with that signer's pinned key: land it with --signer git; nothing was done",
+            r.describe()
+        );
+    }
+    Ok(())
+}
+
+/// Whether this build may land with `--signer github`. A `test-signers` build keeps it (its tests
+/// stand in for GitHub); every other build refuses it until a pinned key for the account GitHub
+/// signs as is compiled in.
+pub const GITHUB_SIGNER_PINNED: bool = cfg!(feature = "test-signers");
+
+/// Refuse `--signer github` unless `pinned`, before anything is read or sent: GitHub's own
+/// `verified` flag is not Bobby's pinned key, so without a key pinned for it the signature on the
+/// commit it makes proves nothing about who made it.
+pub fn github_signer_pinned(signer: Signer, pinned: bool) -> Result<()> {
+    if signer == Signer::GitHub && !pinned {
+        bail!("cake land --signer github needs pinned key for the account GitHub signs as; not in this build, and GitHub's verified flag is not Bobby's key. Land with --signer git. Nothing was read or done");
+    }
+    Ok(())
+}
+
+/// `cake land`'s plan queue (main.rs) merges a slice PR by squash (`merge-async`, pinned to the
+/// head's `sha`). Where a signature is required, it sends that merge only on Bobby's own signature
+/// over exactly it (`cake_sign`). Required means:
+/// - the repository is one the push policy (`policy/push.toml`) requires a signature for;
+/// - or its owner is `empathic`;
+/// - or its name is not plainly owner/name;
+/// - or GitHub's answer for the pull request does not say whose repository it is, or names one
+///   of those.
+/// A read that failed is held to the gate too.
+pub fn merge_needs_bobbys_signature(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    seen: Option<std::result::Result<&Value, &anyhow::Error>>,
+) -> bool {
+    let required = |r: &str| {
+        policy.required_for(r).is_some()
+            || r.split('/').next().is_some_and(|o| o.eq_ignore_ascii_case("empathic"))
+    };
+    required(repo)
+        || cake_sign::repo_name(repo).is_err()
+        || seen.is_some_and(|s| {
+            s.ok()
+                .and_then(|p| p["base"]["repo"]["full_name"].as_str())
+                .is_none_or(required)
+        })
+}
+
+/// `cake land`'s restack (main.rs `restack_after`) pushes PR heads that `tree::reparent_onto`
+/// made again. Those heads are unsigned. Where the push policy requires a signature for the
+/// repository, by its name or by the remote's URL, the new head must pass `verify` (the one
+/// Verifier, Bobby's pinned key) before it is pushed. Otherwise the restack is refused and
+/// nothing is pushed.
+fn restacked_may_push(
+    policy: &crate::push_policy::Policy,
+    repo: &str,
+    url: &str,
+    new: &str,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if let Some(r) = policy.required_for(repo).or_else(|| policy.required_in_url(url)) {
+        verify().with_context(|| {
+            format!(
+                "{repo}: {}, and the restacked head {new} is not signed by that signer's pinned key; nothing was pushed",
+                r.describe()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// One restacked head pushed: the only place `cake land`'s restack (main.rs `restack_after`)
+/// pushes. Where a signature is required, `restacked_may_push` runs here, before the push, so no
+/// caller can push a restacked head without it. The push uses the trunk guard and lease of
+/// `trunk::push_args`, and runs on the pinned git, sealed, with the pinned gh and ssh
+/// (`transport_git`), in a scratch repository (`cake_core::seal`) that holds the head and no
+/// other ref. `push.remote` is not used: the URL comes from `gh_repo`. The push is read back
+/// with `ls-remote`.
+#[allow(clippy::too_many_arguments)]
+pub fn restack_push<S: AsRef<str>>(
+    repo: &Path,
+    home: &Path,
+    policy: &crate::push_policy::Policy,
+    gh_repo: &str,
+    url: &str,
+    push: &trunk::Push,
+    trunks: &[S],
+    number: u64,
+    verify: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    restacked_may_push(policy, gh_repo, url, push.source, verify)?;
+    let target = cake_core::seal::remote_url(gh_repo)?;
+    restack_push_to(repo, home, &target, push, trunks, number)
+}
+
+/// The push of `restack_push`, to an explicit target (the tests send it to a local path).
+fn restack_push_to<S: AsRef<str>>(
+    repo: &Path,
+    home: &Path,
+    target: &str,
+    push: &trunk::Push,
+    trunks: &[S],
+    number: u64,
+) -> Result<()> {
+    // The head goes into a fresh scratch repository by its full id, and is pushed from there to
+    // a URL built from the repository's name (cake_core::seal): nothing in `repo`'s own
+    // configuration or refs can send, or stand in for, another commit or another place.
+    let sealed = cake_core::seal::Scratch::new(home)?.adopt(repo, push.source)?;
+    let args = trunk::push_args(
+        &format!("restack #{number}"),
+        &sealed,
+        target,
+        push.branch,
+        push.lease,
+        trunks,
+    )?;
+    let out = sealed
+        .transport()?
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !out.status.success() {
+        bail!(
+            "restack #{number}: git could not send {} to {}; nothing else was pushed ({})",
+            push.source,
+            push.branch,
+            cake_core::seal::redact(String::from_utf8_lossy(&out.stderr).trim())
+        );
+    }
+    sealed.confirm(target, push.branch).with_context(|| {
+        format!("restack #{number}: the remote does not hold {} after the push", push.source)
+    })?;
+    Ok(())
 }
 
 pub fn signer_of(word: &str) -> Result<Signer> {
@@ -437,13 +595,18 @@ pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> 
     false
 }
 
-/// The newest run of each check name in a check-runs list (`{check_runs: [...]}`; run ids grow,
-/// so the highest id per name is the newest). Read without the generated types, so a conclusion
-/// they do not know (`stale`) is a conclusion to judge, not a list that cannot be read. A run with
-/// a conclusion is finished whatever its `status` reads: GitHub left cake#372's nix run reading
-/// `in_progress` with conclusion `success` (2026-12-15), and a wait on it ran to its stop. A
-/// `completed_at` alone is not enough: a re-run can carry the old one while it goes again.
-pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
+/// The newest run of each check name, among the runs of exactly `head`, in a check-runs list
+/// (`{check_runs: [...]}`; run ids grow, so the highest id per name is the newest). Read without
+/// the generated types, so a conclusion they do not know (`stale`) is a conclusion to judge, not a
+/// list that cannot be read.
+///
+/// A check counts only when its `status` is `completed`, and only for the commit it ran on: a run
+/// whose `head_sha` is another commit, or is not given, is not a run of `head` and is left out, so
+/// a required check it would have satisfied reads as not yet reported. A conclusion on a run whose
+/// status is not `completed` is not a result: GitHub once left cake#372's nix run reading
+/// `in_progress` beside `success` (2026-12-15), and the seal waits for that run to finish instead
+/// of reading it as a pass. (This reverses the earlier rule that a conclusion meant finished.)
+pub fn newest_runs(v: &Value, head: &str) -> Result<Vec<Run>> {
     let list = v["check_runs"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("not a check-runs list"))?;
@@ -454,13 +617,16 @@ pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
         else {
             bail!("a check run without an id, a name or a status");
         };
+        if r["head_sha"].as_str() != Some(head) {
+            continue;
+        }
         if by.get(name).is_none_or(|x| x.0 < id) {
             let conclusion = r["conclusion"].as_str().unwrap_or("");
-            let done = !conclusion.is_empty();
             let run = Run {
                 name: name.to_string(),
-                status: if done { "completed" } else { status }.to_string(),
-                conclusion: conclusion.to_string(),
+                status: status.to_string(),
+                // a conclusion is read only from a finished run
+                conclusion: if status == "completed" { conclusion } else { "" }.to_string(),
                 url: r["html_url"].as_str().unwrap_or("").to_string(),
             };
             by.insert(name.to_string(), (id, run));
@@ -600,7 +766,13 @@ pub struct Facts {
     pub parent_is_tip: bool,
     /// merged into the trunk against its parent, it is clean and changes something
     pub merges_clean: bool,
-    /// GitHub says the commit is verified
+    /// the commit is this landing's own, by cake's own finding on its rehashed bytes: Bobby's
+    /// pinned key signed it (`--signer git`), or (`--signer github`) this very run asked GitHub
+    /// for it and its tree and parent are the ones asked for. The second is NOT a signature:
+    /// a commit GitHub made is never counted as signed by Bobby, only as made by this run.
+    /// Nothing GitHub says sets it.
+    pub own_commit: bool,
+    /// GitHub says the commit is verified: it can only refuse, never stand in for `own_commit`
     pub verified: bool,
 }
 
@@ -608,8 +780,9 @@ pub struct Facts {
 pub enum Standing {
     /// signed and current: no new signature
     Current,
-    /// it is this landing's own signed commit and still fits, but GitHub does not show it as
-    /// verified: a new signature by the same key would fare no better
+    /// it is this landing's own signed commit, cake verified its signature, and it still fits,
+    /// but GitHub does not show it as verified: a new signature by the same key would fare no
+    /// better
     Unverified,
     /// anything else: one commit is built and signed
     NotCurrent,
@@ -623,6 +796,7 @@ pub fn standing(f: &Facts, strict: bool) -> Standing {
         || !f.parent_on_trunk
         || (strict && !f.parent_is_tip)
         || !f.merges_clean
+        || !f.own_commit
     {
         return Standing::NotCurrent;
     }
@@ -861,10 +1035,14 @@ pub fn wait_checks_noting(
 }
 
 /// The newest run of each check name that was cancelled and has annotations: `(id, name)`. Only
-/// these are asked why (one GET each, once).
-pub fn cancelled_with_annotations(v: &Value) -> Vec<(i64, String)> {
+/// these are asked why (one GET each, once). Only runs of `sha`, the signed head, count: a run
+/// of another commit is never read, as `newest_runs` does not read it either.
+pub fn cancelled_with_annotations(v: &Value, sha: &str) -> Vec<(i64, String)> {
     let mut by: BTreeMap<String, &Value> = BTreeMap::new();
     for r in v["check_runs"].as_array().into_iter().flatten() {
+        if r["head_sha"].as_str() != Some(sha) {
+            continue;
+        }
         let (Some(id), Some(name)) = (r["id"].as_i64(), r["name"].as_str()) else { continue };
         if by.get(name).is_none_or(|x| x["id"].as_i64().unwrap_or(0) < id) {
             by.insert(name.to_string(), r);
@@ -948,13 +1126,6 @@ pub fn message(title: &str, bullets: &str) -> String {
         m.push('\n');
     }
     m
-}
-
-/// Whether a raw commit (`git cat-file commit`) carries a signature header.
-pub fn has_signature(raw: &str) -> bool {
-    raw.lines()
-        .take_while(|l| !l.is_empty())
-        .any(|l| l.starts_with("gpgsig ") || l.starts_with("gpgsig-sha256 "))
 }
 
 /// What `git merge-tree --write-tree --name-only --no-messages` said.
@@ -1128,7 +1299,8 @@ fn append_text(file: &Path, line: &str) -> Result<()> {
         .create(true)
         .append(true)
         .open(file)?;
-    f.write_all(format!("{line}\n").as_bytes())?;
+    // redacted: a persisted line never holds a URL's userinfo
+    f.write_all(format!("{}\n", cake_core::seal::redact(line)).as_bytes())?;
     f.sync_all()?;
     Ok(())
 }
@@ -1155,8 +1327,9 @@ fn default_state(repo: &str) -> Result<PathBuf> {
 /// Where the trunk's tip is kept in the clone.
 const TRUNK_REF: &str = "refs/cake-land/trunk";
 
-/// The landing's own bare clone.
-struct Git(PathBuf);
+/// The landing's own bare clone, and the home its sealed git runs under (the account's, from
+/// the password database).
+struct Git(PathBuf, PathBuf);
 
 impl Git {
     fn branch_moved(&self, github: &str, branch: &str, head: &str) -> bool {
@@ -1167,15 +1340,19 @@ impl Git {
 
     /// `<state>/clone`: made once (`git init --bare`, one remote), reused after. Only what a
     /// landing needs is ever fetched into it.
-    fn open(state: &Path, url: &str) -> Result<Git> {
+    fn open(state: &Path, url: &str, home: &Path) -> Result<Git> {
         let dir = state.join("clone");
-        let g = Git(dir.clone());
+        let g = Git(dir.clone(), home.to_path_buf());
+        // refused here, before any git runs in it, as well as before each call (`cmd`)
+        cake_core::git_guard::check_state_clone(&dir, home)?;
         if dir.join("HEAD").exists() {
             let have = g.ok(&["remote", "get-url", "origin"])?;
             if have != url {
                 bail!(
-                    "{} is a clone of {have}, not of {url}: give another --state, or remove that directory; nothing was done",
-                    dir.display()
+                    "{} is a clone of {}, not of {}: give another --state, or remove that directory; nothing was done",
+                    dir.display(),
+                    cake_core::seal::redact(&have),
+                    cake_core::seal::redact(url)
                 );
             }
         } else {
@@ -1186,24 +1363,31 @@ impl Git {
         Ok(g)
     }
 
-    /// git in the clone, and nowhere else: a `GIT_DIR`, `GIT_WORK_TREE` or `GIT_INDEX_FILE` in
-    /// the caller's environment would send it to another repository, so they are taken out.
-    fn cmd(&self) -> Command {
-        let mut c = Command::new("git");
-        c.arg("-C")
-            .arg(&self.0)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
-        c
+    /// git in the clone, and nowhere else: the pinned git, sealed
+    /// (`cake_core::pinned_tools::transport_git`): none of the caller's environment (a `GIT_DIR`,
+    /// `GIT_CONFIG_*`, `GIT_EXEC_PATH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS` or `PATH` of the caller's
+    /// would send it elsewhere or run another program), no system or global configuration, the
+    /// pinned gh as its one credential helper for github.com and the pinned ssh as its ssh.
+    ///
+    /// The clone's own configuration is read first, every call, and anything but what `init` and
+    /// `remote add origin` wrote refuses before git runs (`cake_core::git_guard`): a hooks path, a
+    /// `url.*.insteadOf`, a merge driver or an include written into it by anything else stops the
+    /// landing. Every call also carries `git_guard::args` (https alone) over the file.
+    fn cmd(&self) -> Result<Command> {
+        cake_core::git_guard::check_state_clone(&self.0, &self.1)?;
+        let mut c = cake_core::pinned_tools::transport_git(&self.1)?;
+        c.args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
+            .arg("-C")
+            .arg(&self.0);
+        Ok(c)
     }
 
     fn raw(&self, a: &[&str]) -> Result<std::process::Output> {
-        self.cmd()
+        self.cmd()?
             .args(a)
             .stdin(Stdio::null())
             .output()
-            .with_context(|| format!("run git {}", a.join(" ")))
+            .with_context(|| format!("run git {}", cake_core::seal::redact(&a.join(" "))))
     }
 
     fn ok(&self, a: &[&str]) -> Result<String> {
@@ -1211,8 +1395,8 @@ impl Git {
         if !o.status.success() {
             bail!(
                 "git {}: {}",
-                a.join(" "),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(&a.join(" ")),
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -1225,13 +1409,12 @@ impl Git {
 
     /// Fetch the trunk's tip; the commit it is at now.
     fn fetch_trunk(&self, trunk: &str) -> Result<String> {
-        self.ok(&[
-            "fetch",
+        self.ok(&cake_core::git_guard::fetch(&[
             "-q",
             "--no-tags",
             "origin",
             &format!("+refs/heads/{trunk}:{TRUNK_REF}"),
-        ])?;
+        ]))?;
         self.ok(&["rev-parse", "--verify", "-q", &format!("{TRUNK_REF}^{{commit}}")])
     }
 
@@ -1241,7 +1424,7 @@ impl Git {
             bail!("`{sha}` is not a full commit id");
         }
         if !self.has(sha) {
-            self.ok(&["fetch", "-q", "--no-tags", "origin", sha])?;
+            self.ok(&cake_core::git_guard::fetch(&["-q", "--no-tags", "origin", sha]))?;
         }
         self.keep("seen", sha)
     }
@@ -1251,25 +1434,68 @@ impl Git {
             .map(|_| ())
     }
 
-    fn parents(&self, sha: &str) -> Result<Vec<String>> {
-        let line = self.ok(&["rev-list", "--parents", "-n", "1", sha])?;
-        Ok(line.split_whitespace().skip(1).map(String::from).collect())
-    }
-
     fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
         let o = self.raw(&["merge-base", "--is-ancestor", a, b])?;
         match o.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
             _ => bail!(
-                "git merge-base --is-ancestor {a} {b}: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                "git merge-base --is-ancestor {} {}: {}",
+                cake_core::seal::redact(a),
+                cake_core::seal::redact(b),
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             ),
         }
     }
 
     fn tree_of(&self, commit: &str) -> Result<String> {
         self.ok(&["rev-parse", "--verify", "-q", &format!("{commit}^{{tree}}")])
+    }
+
+    /// The best common ancestor of `a` and `b`.
+    fn merge_base(&self, a: &str, b: &str) -> Result<String> {
+        self.ok(&["merge-base", a, b])
+    }
+
+    /// Does merge commit `m` carry `head`, as `m`'s own rehashed bytes say (`signed_by::parts`,
+    /// not git's or GitHub's report)? It does when it is `head`. Otherwise `m`'s tree must be
+    /// `head` merged cleanly onto `m`'s one other parent `p`, against their merge base:
+    /// - a squash: `m` has one parent `p` (wherever the trunk was);
+    /// - a merge commit: `m` has two parents, one of them `head`, and `p` is the other.
+    ///
+    /// Having `head` as a parent is not enough: a merge whose tree drops `head`'s change (an
+    /// `ours` merge, or one edited after) holds `head` in its history but not in its tree. Any
+    /// other shape (an octopus, a merge without `head`) does not carry it. Both are in the clone.
+    fn carries(&self, m: &str, head: &str) -> Result<bool> {
+        if m == head {
+            return Ok(true);
+        }
+        let parts = signed_by::parts(&self.0, m)?;
+        let p = match parts.parents.as_slice() {
+            [p] => p,
+            [a, b] if b == head && a != head => a,
+            [a, b] if a == head && b != head => b,
+            _ => return Ok(false),
+        };
+        let base = self.merge_base(p, head)?;
+        Ok(matches!(self.merge_tree(&base, p, head)?, Merged::Clean(t) if t == parts.tree))
+    }
+
+    /// Merge commit `m` is on the trunk (`tip` has it) and carries `head` ([`Self::carries`]),
+    /// both fetched by id; `Err` says why not.
+    fn landed_as(&self, m: &str, head: &str, tip: &str, trunk: &str) -> Result<()> {
+        if !trunk::is_commit_id(m) {
+            bail!("GitHub names no merge commit for it");
+        }
+        self.fetch_commit(m)?;
+        self.fetch_commit(head)?;
+        if !self.is_ancestor(m, tip)? {
+            bail!("{} is not on {trunk}", short(m));
+        }
+        if !self.carries(m, head)? {
+            bail!("{} does not hold {}'s change", short(m), short(head));
+        }
+        Ok(())
     }
 
     /// The tree of `theirs` merged into `ours` against `base`, or the files in conflict.
@@ -1288,7 +1514,7 @@ impl Git {
                 "git merge-tree of {} into {}: {}",
                 short(theirs),
                 short(ours),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             )
         })
     }
@@ -1297,7 +1523,7 @@ impl Git {
     /// never sent, with an identity of its own so it needs none of the user's. It is not signed
     /// (git commit-tree signs only when told to with -S).
     fn pretend(&self, tree: &str, parent: &str) -> Result<String> {
-        let o = self.cmd()
+        let o = self.cmd()?
             .args([
                 "commit-tree",
                 "-p",
@@ -1317,34 +1543,41 @@ impl Git {
         if !o.status.success() || !trunk::is_commit_id(&sha) {
             bail!(
                 "git commit-tree (a simulated landing): {}",
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             );
         }
         Ok(sha)
     }
 
-    /// THE signature: `git commit-tree -S` of `tree` on `parent`, under the user's own git
-    /// configuration. No key and no option is passed, so the key, the format and the program are
-    /// the user's, and so is the touch. git's prompts go to the terminal (stdin and stderr are
-    /// the caller's). An error unless git made a commit that carries a signature.
-    fn sign(&self, tree: &str, parent: &str, message_file: &Path) -> Result<String> {
-        let o = self.cmd()
-            .args(["commit-tree", "-S", "-p", parent, "-F"])
-            .arg(message_file)
-            .arg(tree)
-            .stdin(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .output()
-            .context("run git commit-tree -S")?;
-        let sha = String::from_utf8_lossy(&o.stdout).trim().to_string();
-        if !o.status.success() || !trunk::is_commit_id(&sha) {
-            bail!("git made no signed commit");
-        }
-        if !has_signature(&self.ok(&["cat-file", "commit", &sha])?) {
-            bail!("the commit git made carries no signature");
-        }
-        Ok(sha)
+    // THE signature is made in a scratch repository, not here: `cake_core::seal::Scratch::sign`
+    // (`git commit-tree -S`, the user's own key, checked by cake's own reading of the rehashed
+    // bytes, then `held_to` below).
+}
+
+/// A commit made on request is the one asked for: its tree is `tree` and its one parent is
+/// `parent`, as its own rehashed bytes say (`signed_by`), not as git or GitHub reports them.
+fn held_to(made: &signed_by::Parts, sha: &str, tree: &str, parent: &str) -> Result<()> {
+    if made.tree != tree {
+        bail!(
+            "the commit made, {}, holds the tree {}, not the tree asked for, {}",
+            short(sha),
+            short(&made.tree),
+            short(tree)
+        );
     }
+    if made.parents != [parent.to_string()] {
+        bail!(
+            "the commit made, {}, stands on {}, not on {} alone as asked",
+            short(sha),
+            if made.parents.is_empty() {
+                "no parent".to_string()
+            } else {
+                made.parents.iter().map(|p| short(p)).collect::<Vec<_>>().join(" and ")
+            },
+            short(parent)
+        );
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- effects: GitHub
@@ -1371,7 +1604,7 @@ impl Hub {
     fn get(&self, path: &str) -> Result<Value> {
         let (st, v) = self.send("GET", path.to_string(), Value::Null)?;
         if st >= 300 {
-            bail!("GET {path} -> {st}: {v}");
+            bail!("GET {path} -> {st}: {}", cake_core::seal::redact(&v.to_string()));
         }
         Ok(v)
     }
@@ -1379,10 +1612,6 @@ impl Hub {
     fn view(&self, n: u64) -> Result<View> {
         let v = self.get(&format!("/repos/{}/pulls/{n}", self.repo))?;
         view_of(&self.repo, n, &v)
-    }
-
-    fn merged(&self, n: u64) -> Result<bool> {
-        Ok(self.view(n)?.merged)
     }
 }
 
@@ -1401,15 +1630,20 @@ fn said(v: &Value) -> String {
 struct Stop {
     /// [`STOPPED`] or [`CONFLICT`]
     state: &'static str,
-    detail: String,
+    /// built from git's, gh's and GitHub's words and the caller's values: held redacted, so no
+    /// stop, however it is made, prints or records a URL's userinfo
+    detail: cake_core::seal::Redacted,
     /// it happened while signing or sending, not while reading: no later pull request is tried
     acting: bool,
 }
 
+/// A stop, its detail redacted (`cake_core::seal::redact`): a detail is built from git's, gh's and
+/// GitHub's own words and from values the caller gave, and is printed and recorded as it is.
 fn stopped(detail: impl Into<String>) -> Stop {
+    let detail: String = detail.into();
     Stop {
         state: STOPPED,
-        detail: detail.into(),
+        detail: cake_core::seal::Redacted::new(detail),
         acting: false,
     }
 }
@@ -1417,7 +1651,7 @@ fn stopped(detail: impl Into<String>) -> Stop {
 fn acting(detail: impl Into<String>) -> Stop {
     Stop {
         state: STOPPED,
-        detail: detail.into(),
+        detail: cake_core::seal::Redacted::new(detail.into()),
         acting: true,
     }
 }
@@ -1491,6 +1725,11 @@ struct Land {
     signer: Signer,
     /// the account gh acts as, with `--signer github` (GitHub signs as it)
     viewer: String,
+    /// cake's own signature check, with Bobby's key pinned (main.rs)
+    verifier: signed_by::Verifier,
+    /// the commits this run made and checked itself (signed and verified, or made by GitHub and
+    /// held to the built tree and parent)
+    made_here: BTreeSet<String>,
 }
 
 impl Land {
@@ -1513,7 +1752,7 @@ impl Land {
     /// and changes nothing.
     fn audit_after(&self, pr: u64, event: &str, head: &str, signed: &str, detail: &str) {
         if let Err(e) = self.audit(pr, event, head, signed, detail) {
-            eprintln!("{pr}: the audit line for `{event}` was not written: {e:#}");
+            cake_core::redacted_eprintln!("{pr}: the audit line for `{event}` was not written: {e:#}");
         }
     }
 
@@ -1526,7 +1765,7 @@ impl Land {
     /// One pull request's line, on stdout, as soon as it is known.
     fn tell(&self, o: &Outcome) {
         if self.lines {
-            crate::out(&format!("{}\n", o.line()));
+            crate::cli::out(&format!("{}\n", o.line()));
         }
     }
 
@@ -1542,6 +1781,7 @@ impl Land {
                     view.base, self.trunk
                 )));
             }
+            self.merged_by_cake(o, view)?;
             return Ok(true);
         }
         self.landable(view)?;
@@ -1557,20 +1797,176 @@ impl Land {
         Ok(false)
     }
 
+    /// A pull request GitHub shows as merged counts as landed by this queue only when it merged at
+    /// the head the queue names (or a commit this state directory signed in its place) and that
+    /// commit verifies under the pinned key. Anything else was merged outside cake: it is said, it
+    /// stops the run, and no `landed` line is written for it.
+    fn merged_by_cake(&self, o: &Outcome, view: &View) -> std::result::Result<(), Stop> {
+        let outside = |why: String| {
+            stopped(format!(
+                "merged outside cake, not recorded as a landing: {why}"
+            ))
+        };
+        // `--prs N` names no head, so the head to compare with is the one this state directory
+        // recorded signing for N: the merged head must be that signed commit, and it must still
+        // verify below. A merged head no record of ours stands behind has no head to compare.
+        let from_record = self
+            .records
+            .iter()
+            .find(|r| r.pr == o.number && r.signed == view.head)
+            .map(|r| r.original.clone());
+        let Some(queued) = o.queued_head.clone().or(from_record) else {
+            return Err(outside(
+                "the queue names no head to compare its merged head with".to_string(),
+            ));
+        };
+        let queued = &queued;
+        if !is_queued_head(&self.records, o.number, &view.head, queued) {
+            return Err(outside(format!(
+                "it merged at {}, and the queue names {}",
+                short(&view.head),
+                short(queued)
+            )));
+        }
+        if let Err(e) = self.git.fetch_commit(&view.head) {
+            return Err(outside(format!(
+                "its merged head {} could not be read to check its signature ({e:#})",
+                short(&view.head)
+            )));
+        }
+        if let Err(e) = self.verifier.verify(&self.git.0, &view.head) {
+            return Err(outside(format!(
+                "its merged head {} is not signed by the pinned key ({e:#})",
+                short(&view.head)
+            )));
+        }
+        // the signed head is not enough: the commit the pull request became must be on the trunk
+        // and hold that head's change, by its own bytes
+        let m = self.merge_commit_of(o.number, view);
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        if let Err(e) = self.git.landed_as(&m, &view.head, &tip, &self.trunk) {
+            return Err(stopped(format!(
+                "cannot establish that {} carries {}; not counted as landed ({e:#})",
+                if m.is_empty() { "its merge commit".to_string() } else { short(&m) },
+                short(&view.head)
+            )));
+        }
+        Ok(())
+    }
+
+    /// The commit pull request `n` became on the trunk: GitHub's `merge_commit_sha`, else what
+    /// this run's merge answered. Empty when neither names one.
+    fn merge_commit_of(&self, n: u64, view: &View) -> String {
+        if trunk::is_commit_id(&view.merge_commit) {
+            view.merge_commit.clone()
+        } else {
+            self.merged_as.get(&n).cloned().unwrap_or_default()
+        }
+    }
+
+    /// After the merge: GitHub's pull request must read back merged at exactly the signed head,
+    /// as exactly the commit the merge answered, and that commit must be the signed commit's
+    /// tree on the base tip it was built on, and on the trunk.
+    fn seal_merge(
+        &self,
+        n: u64,
+        sha: &str,
+        v: &View,
+        became: &Option<String>,
+    ) -> std::result::Result<(), Stop> {
+        let bad = |why: String| {
+            stopped(format!(
+                "GitHub shows it merged, but not as signed: {why}. It is not recorded as landed"
+            ))
+        };
+        if v.head != sha {
+            return Err(bad(format!(
+                "it is merged at {}, not at the signed {}",
+                short(&v.head),
+                short(sha)
+            )));
+        }
+        let Some(became) = became else {
+            return Err(bad("the merge reply named no commit".to_string()));
+        };
+        if v.merge_commit != *became {
+            return Err(bad(format!(
+                "its merge commit is {}, and the merge answered {}",
+                short(&v.merge_commit),
+                short(became)
+            )));
+        }
+        let tip = self.git.fetch_trunk(&self.trunk)?;
+        self.git.fetch_commit(became)?;
+        self.git.fetch_commit(sha)?;
+        if !self.git.is_ancestor(became, &tip)? {
+            return Err(bad(format!(
+                "{} is not on {}",
+                short(became),
+                self.trunk
+            )));
+        }
+        // The trunk may have moved since the commit was signed: a pull request signed at the start
+        // of a run lands after the ones queued before it. Its merge commit then stands on the tip
+        // those left, not on the base tip it was built on, and its tree is the signed change
+        // merged onto that tip. Where the trunk did not move the tree is the signed tree itself.
+        let built_on = signed_by::parts(&self.git.0, sha)?.parents;
+        let landed_on = signed_by::parts(&self.git.0, became)?.parents;
+        if built_on.len() != 1 || landed_on.len() != 1 {
+            return Err(bad(format!(
+                "{} does not stand on {}, the base tip the signed commit was built on",
+                short(became),
+                built_on.first().map(|p| short(p)).unwrap_or_default()
+            )));
+        }
+        let (base, under) = (&built_on[0], &landed_on[0]);
+        if base != under && !self.git.is_ancestor(base, under)? {
+            return Err(bad(format!(
+                "{} does not stand on {}, the base tip the signed commit was built on",
+                short(became),
+                short(base)
+            )));
+        }
+        let expected = if base == under {
+            self.git.tree_of(sha)?
+        } else {
+            match self.git.merge_tree(base, under, sha)? {
+                Merged::Clean(t) => t,
+                Merged::Conflict(_) => String::new(),
+            }
+        };
+        if expected.is_empty() || self.git.tree_of(became)? != expected {
+            return Err(bad(format!(
+                "the tree of {} is not the tree of the signed {} on the trunk it merged onto",
+                short(became),
+                short(sha)
+            )));
+        }
+        let _ = n;
+        Ok(())
+    }
+
     /// Has pull request `m` landed on the trunk as `onto` has it? Merged is not enough: its base
-    /// must be the trunk, and the commit it became must be in `onto`'s history.
+    /// must be the trunk, the commit it became must be in `onto`'s history, and the head it
+    /// merged at must verify under the pinned key (the same check [`Self::merged_by_cake`] makes
+    /// of a merged pull request): a parent merged at a head the pinned key did not sign, or one
+    /// that cannot be read to check, has not landed, so a child is never stacked on it.
     fn landed_on_trunk(&self, m: u64, onto: &str) -> Result<bool> {
         let v = self.hub.view(m)?;
-        let became = if trunk::is_commit_id(&v.merge_commit) {
-            v.merge_commit.clone()
-        } else {
-            self.merged_as.get(&m).cloned().unwrap_or_default()
-        };
-        Ok(v.merged
+        let became = self.merge_commit_of(m, &v);
+        if !(v.merged
             && v.base == self.trunk
             && trunk::is_commit_id(&became)
             && self.git.has(&became)
             && self.git.is_ancestor(&became, onto)?)
+        {
+            return Ok(false);
+        }
+        // and the commit it became carries the head that verified: a merge commit that holds
+        // another change has not landed this one (any error reading it counts as not landed)
+        Ok(self.git.fetch_commit(&v.head).is_ok()
+            && self.verifier.verify(&self.git.0, &v.head).is_ok()
+            && self.git.landed_as(&became, &v.head, onto, &self.trunk).is_ok())
     }
 
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
@@ -1636,13 +2032,34 @@ impl Land {
                 }
                 Err(e) => reason = format!("{e:#}"),
             }
-            eprintln!(
+            cake_core::redacted_eprintln!(
                 "{}: GitHub does not show it as verified yet ({reason}); read {} of 3",
                 short(sha),
                 i + 1
             );
         }
         (false, reason)
+    }
+
+    /// Is `head` this landing's own commit, by cake's own finding? `--signer git`: Bobby's pinned
+    /// key signed the commit object in the clone (GitHub's `verified` plays no part).
+    /// `--signer github`: this very run asked GitHub for it and checked its tree and parent
+    /// (`made_here`). That is no signature of Bobby's and is never counted as one: GitHub signs
+    /// as the account gh acts as, and a commit an earlier run had GitHub make is made again.
+    fn own_commit(&self, n: u64, head: &str) -> bool {
+        match self.signer {
+            Signer::Git => match self.verifier.verify(&self.git.0, head) {
+                Ok(_) => true,
+                Err(e) => {
+                    cake_core::redacted_eprintln!(
+                        "{n}: its head {} is recorded as signed here, but {e:#}; it is signed again",
+                        short(head)
+                    );
+                    false
+                }
+            },
+            Signer::GitHub => self.made_here.contains(head),
+        }
     }
 
     /// Step 3: is `head` already this landing's signed commit, and current on `onto`? A head
@@ -1656,7 +2073,8 @@ impl Land {
         if !self.records.iter().any(|r| r.pr == n && r.signed == head) {
             return Ok(not(""));
         }
-        let parents = self.git.parents(head)?;
+        // the parents its own rehashed bytes name: grafts and replace refs play no part
+        let parents = signed_by::parts(&self.git.0, head)?.parents;
         if parents.len() != 1 {
             return Ok(not(""));
         }
@@ -1675,8 +2093,14 @@ impl Land {
             parent_on_trunk: on_trunk,
             parent_is_tip: parent == onto,
             merges_clean: tree.is_some(),
+            own_commit: true,
             verified: true,
         };
+        // the signature is checked here, on the object, only for a head that fits otherwise
+        if standing(&facts, self.strict) != Standing::Current {
+            return Ok(not(""));
+        }
+        facts.own_commit = self.own_commit(n, head);
         // GitHub is asked only about a head everything else holds for
         if standing(&facts, self.strict) != Standing::Current {
             return Ok(not(""));
@@ -1741,10 +2165,10 @@ impl Land {
             Merged::Conflict(files) => {
                 return Err(Stop {
                     state: CONFLICT,
-                    detail: format!(
+                    detail: cake_core::seal::Redacted::new(format!(
                         "it does not go onto {trunk} cleanly: {}",
                         files.join(", ")
-                    ),
+                    )),
                     acting: false,
                 });
             }
@@ -1808,18 +2232,28 @@ impl Land {
         let text = self
             .message_for(n, &view.title, head, onto, &built.base)
             .map_err(|e| acting(format!("{e:#}")))?;
-        let file = self.state.join(format!("message-{n}.txt"));
-        std::fs::write(&file, &text)
-            .map_err(|e| acting(format!("cannot write {}: {e}", file.display())))?;
+        // the commit is made in, and pushed from, a scratch repository of cake's own that holds
+        // it under `refs/cake/out` alone: no name in the state clone can stand in for it
+        let scratch = cake_core::seal::Scratch::new(&self.git.1)
+            .map_err(|e| acting(format!("{e:#}; nothing was pushed")))?;
         self.rec.at(n, runs::SIGNING);
-        let signed = match self.signer {
+        let sealed = match self.signer {
             Signer::Git => {
-                eprintln!("{n}: signing one commit (your own git signing key)");
-                self.git.sign(&built.tree, onto, &file)
+                cake_core::redacted_eprintln!("{n}: signing one commit (your own git signing key)");
+                scratch.sign(
+                    &self.git.0,
+                    &built.tree,
+                    onto,
+                    text.as_bytes(),
+                    &crate::approvers::git_signing_args(),
+                    &self.verifier,
+                    |parts, sha| held_to(parts, sha, &built.tree, onto),
+                )
             }
             Signer::GitHub => {
-                eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
+                cake_core::redacted_eprintln!("{n}: GitHub makes and signs one commit (as {})", self.viewer);
                 self.github_commit(n, &built.tree, onto, &text)
+                    .and_then(|made| scratch.adopt(&self.git.0, &made))
             }
         }
         .map_err(|e| {
@@ -1827,6 +2261,20 @@ impl Land {
                 "the commit was not signed ({e:#}); nothing was pushed"
             ))
         })?;
+        let signed = sealed.commit().to_string();
+        // the state clone learns the commit by its id from the scratch repository, hashed (and,
+        // for our own key, verified) again, before it is recorded there
+        sealed
+            .bring_back(
+                &self.git.0,
+                matches!(self.signer, Signer::Git).then_some(&self.verifier),
+            )
+            .map_err(|e| {
+                acting(format!(
+                    "the signed commit could not be read back ({e:#}); nothing was pushed"
+                ))
+            })?;
+        self.made_here.insert(signed.clone());
         // on disk before the push: a run that dies here knows the commit as its own
         self.git
             .keep("signed", &signed)
@@ -1836,7 +2284,14 @@ impl Land {
                     &format!("{n} {head} {signed}"),
                 )
             })
-            .and_then(|()| self.audit(n, "signed", head, &signed, &built.stat))
+            .and_then(|()| {
+                // GitHub's own signature is not Bobby's: that commit is `made-by-github`, never `signed`
+                let event = match self.signer {
+                    Signer::Git => "signed",
+                    Signer::GitHub => "made-by-github",
+                };
+                self.audit(n, event, head, &signed, &built.stat)
+            })
             .map_err(|e| {
                 acting(format!(
                     "the signed commit could not be recorded ({e:#}); nothing was pushed"
@@ -1848,21 +2303,28 @@ impl Land {
             signed: signed.clone(),
         });
         self.note(n, head);
+        let url = cake_core::seal::remote_url(&self.hub.repo)
+            .map_err(|e| acting(format!("{e:#}")))?;
         let args = trunk::commit_push_args(
             "cake land",
-            &trunk::Push {
-                remote: "origin",
-                branch: &view.branch,
-                lease: head,
-                source: &signed,
-            },
+            &sealed,
+            &url,
+            &view.branch,
+            head,
             &self.trunks,
         )
         .map_err(|e| acting(format!("{e:#}")))?;
-        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-        let o = self.git.raw(&argv).map_err(|e| acting(format!("{e:#}")))?;
+        let o = sealed
+            .transport()
+            .and_then(|mut c| {
+                c.args(&args)
+                    .stdin(Stdio::null())
+                    .output()
+                    .context("run git push")
+            })
+            .map_err(|e| acting(format!("{}", cake_core::seal::redact(&format!("{e:#}")))))?;
         if !o.status.success() {
-            let err = String::from_utf8_lossy(&o.stderr);
+            let err = cake_core::seal::redact(&String::from_utf8_lossy(&o.stderr));
             // why it was refused is read from the remote, not from git's words: the lease was on
             // `head`, so a branch that is anywhere else by now (or gone) has moved
             let moved = self.git.branch_moved(&self.hub.base, &view.branch, head);
@@ -1876,9 +2338,14 @@ impl Land {
                 )
             }));
         }
+        // what the remote now holds under the branch is read back; anything but the sealed
+        // commit stops here, before "pushed" is recorded and before any merge
+        sealed
+            .confirm(&url, &view.branch)
+            .map_err(|e| acting(format!("{e:#}")))?;
         self.audit_after(n, "pushed", head, &signed, &view.branch);
         self.rec.phase(runs::PUSHED);
-        eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
+        cake_core::redacted_eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
         Ok(signed)
     }
 
@@ -1893,7 +2360,7 @@ impl Land {
                 "git diff-tree {} {}: {}",
                 short(old),
                 short(new),
-                String::from_utf8_lossy(&o.stderr).trim()
+                cake_core::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
             )));
         }
         Ok(o.stdout)
@@ -1902,13 +2369,15 @@ impl Land {
     /// Step 5 with `--signer github`: GitHub makes the commit of `tree` on `parent` and signs it
     /// as the account gh acts as. It is made on a scratch branch at `parent` (a pull request's
     /// branch cannot pass through the trunk's tip: GitHub closes a pull request with no commits),
-    /// fetched, and held to the built tree, its one parent and GitHub's word that it is verified,
-    /// all before the scratch branch is deleted again, whatever happened. The commit.
+    /// fetched, and held to the built tree and its one parent (checked here, on the object), all
+    /// before the scratch branch is deleted again, whatever happened. GitHub's `verified` is read
+    /// too, and can only refuse: the signature is GitHub's own, not a key of Bobby's, and the
+    /// commit counts as this run's only because this run made it and checked it. The commit.
     fn github_commit(&self, n: u64, tree: &str, parent: &str, message: &str) -> Result<String> {
         let changes = github_changes(
             &self
                 .git_diff_tree(parent, tree)
-                .map_err(|s| anyhow::anyhow!(s.detail))?,
+                .map_err(|s| anyhow::anyhow!("{}", s.detail))?,
         )
         .map_err(|why| anyhow::anyhow!("GitHub cannot make this commit: {why}"))?;
         let mut adds = vec![];
@@ -1944,11 +2413,11 @@ impl Land {
         let made = self.commit_on_scratch(&scratch, tree, parent, message, &adds, &dels);
         match self.hub.send("DELETE", gone, Value::Null) {
             Ok((st, _)) if st < 300 => {}
-            Ok((st, v)) => eprintln!(
+            Ok((st, v)) => cake_core::redacted_eprintln!(
                 "{n}: the scratch branch {scratch} was not deleted (HTTP {st}: {}); delete it by hand",
                 said(&v)
             ),
-            Err(e) => eprintln!(
+            Err(e) => cake_core::redacted_eprintln!(
                 "{n}: the scratch branch {scratch} was not deleted ({e:#}); delete it by hand"
             ),
         }
@@ -1975,22 +2444,17 @@ impl Land {
             .unwrap_or("")
             .to_string();
         if st >= 300 || v.get("errors").is_some_and(|e| !e.is_null()) || !trunk::is_commit_id(&oid) {
-            bail!("GitHub made no commit (HTTP {st}: {v})");
+            bail!(
+                "GitHub made no commit (HTTP {st}: {})",
+                cake_core::seal::redact(&v.to_string())
+            );
         }
         self.git.fetch_commit(&oid)?;
-        if self.git.tree_of(&oid)? != tree {
-            bail!(
-                "the commit GitHub made, {}, does not hold the tree that was built",
-                short(&oid)
-            );
-        }
-        if self.git.parents(&oid)? != [parent.to_string()] {
-            bail!(
-                "the commit GitHub made, {}, does not stand on {} alone",
-                short(&oid),
-                short(parent)
-            );
-        }
+        // the commit is read and hashed here, never taken as GitHub or git describes it
+        let made = signed_by::parts(&self.git.0, &oid)
+            .with_context(|| format!("read the commit GitHub made, {}", short(&oid)))?;
+        held_to(&made, &oid, tree, parent)
+            .context("GitHub did not make the commit asked for")?;
         let (verified, reason) = self.verified(&oid);
         if !verified {
             bail!(
@@ -2021,14 +2485,14 @@ impl Land {
                 said(&v)
             )));
         }
-        eprintln!("{n}: now based on {}", self.trunk);
+        cake_core::redacted_eprintln!("{n}: now based on {}", self.trunk);
         Ok(())
     }
 
     /// Step 6's wait: every check of exactly `sha`.
     fn wait_for_checks(&self, n: u64, sha: &str) -> std::result::Result<(), Stop> {
         self.rec.at(n, runs::WAITING_CHECKS);
-        eprintln!("{n}: waiting for the checks of {}", short(sha));
+        cake_core::redacted_eprintln!("{n}: waiting for the checks of {}", short(sha));
         let path = format!("/repos/{}/commits/{sha}/check-runs", self.hub.repo);
         // the CI doorbell, subscribed before the first read (doorbell.rs); without it, every 20 s
         let mut bell = match crate::doorbell::path()
@@ -2036,11 +2500,11 @@ impl Land {
             .and_then(|p| crate::doorbell::Doorbell::subscribe(&p, &self.hub.repo, sha))
         {
             Ok(b) => {
-                eprintln!("{n}: reading the checks on each CI event for {} (hooks-edge's doorbell)", short(sha));
+                cake_core::redacted_eprintln!("{n}: reading the checks on each CI event for {} (hooks-edge's doorbell)", short(sha));
                 Some(b)
             }
             Err(e) => {
-                eprintln!("{n}: no CI doorbell ({e}); reading the checks every {SETTLE_SECS} s");
+                cake_core::redacted_eprintln!("{n}: no CI doorbell ({e}); reading the checks every {SETTLE_SECS} s");
                 None
             }
         };
@@ -2050,8 +2514,8 @@ impl Land {
             &mut || {
                 let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .map_err(|e| format!("{e:#}"))?;
-                let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
-                for (id, name) in cancelled_with_annotations(&v) {
+                let mut runs = newest_runs(&v, sha).map_err(|e| format!("{e:#}"))?;
+                for (id, name) in cancelled_with_annotations(&v, sha) {
                     let t = *timed_out.entry(id).or_insert_with(|| {
                         self.hub
                             .get(&format!("/repos/{}/check-runs/{id}/annotations", self.hub.repo))
@@ -2071,20 +2535,20 @@ impl Land {
                     return b.wait(secs);
                 }
                 if bell.take().is_some() {
-                    eprintln!("{n}: the CI doorbell hung up; reading the checks every {SETTLE_SECS} s");
+                    cake_core::redacted_eprintln!("{n}: the CI doorbell hung up; reading the checks every {SETTLE_SECS} s");
                 }
                 let s = secs.min(SETTLE_SECS);
                 self.sleeper.sleep(s);
                 s
             },
             &mut |line: String| {
-                eprintln!("{n}: {line}");
+                cake_core::redacted_eprintln!("{n}: {line}");
                 self.rec.touch();
             },
         );
         match done {
             Ok(summary) => {
-                eprintln!("{n}: {summary}");
+                cake_core::redacted_eprintln!("{n}: {summary}");
                 Ok(())
             }
             Err(why) => Err(stopped(format!(
@@ -2108,7 +2572,7 @@ impl Land {
                 "it could not be marked ready (HTTP {st}: {v})"
             )));
         }
-        eprintln!("{n}: marked ready for review");
+        cake_core::redacted_eprintln!("{n}: marked ready for review");
         Ok(())
     }
 
@@ -2123,7 +2587,7 @@ impl Land {
                     Mergeable::Conflict => {
                         return Err(Stop {
                             state: CONFLICT,
-                            detail: format!("GitHub says it conflicts with {}", self.trunk),
+                            detail: cake_core::seal::Redacted::new(format!("GitHub says it conflicts with {}", self.trunk)),
                             acting: false,
                         });
                     }
@@ -2133,7 +2597,7 @@ impl Land {
             }
             // a line a minute at least (each pass is 20 seconds), and at once for a failed read
             if i % 3 == 0 || last.starts_with("it could not be read") {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "{n}: waiting for GitHub to say it can merge, {} min elapsed ({last})",
                     i / 3
                 );
@@ -2170,12 +2634,15 @@ impl Land {
             if i > 0 {
                 self.sleeper.sleep(10);
             }
-            match self.hub.merged(n) {
-                Ok(true) => return Ok(became),
-                Ok(false) => {
+            match self.hub.view(n) {
+                Ok(v) if v.merged => {
+                    self.seal_merge(n, sha, &v, &became)?;
+                    return Ok(became);
+                }
+                Ok(_) => {
                     // a line a minute at least (each pass is 10 seconds)
                     if i % 6 == 0 {
-                        eprintln!(
+                        cake_core::redacted_eprintln!(
                             "{n}: waiting for GitHub to show it as merged, {} min elapsed",
                             i / 6
                         );
@@ -2183,7 +2650,7 @@ impl Land {
                     }
                 }
                 Err(e) => {
-                    eprintln!(
+                    cake_core::redacted_eprintln!(
                         "{n}: could not ask whether it is merged ({e:#}); {} min elapsed",
                         i / 6
                     );
@@ -2211,7 +2678,7 @@ impl Land {
             match self.hub.view(e.number) {
                 Ok(v) if v.state == "open" => self.note(e.number, &v.head),
                 Ok(_) => {}
-                Err(err) => eprintln!(
+                Err(err) => cake_core::redacted_eprintln!(
                     "{}: GitHub's answer could not be read yet ({err:#}); it is read again when its turn comes",
                     e.number
                 ),
@@ -2242,7 +2709,7 @@ impl Land {
                 &mut s.prepared,
             ) {
                 o.state = stop.state.to_string();
-                o.detail = stop.detail;
+                o.detail = stop.detail.to_string();
                 s.acting_stop = stop.acting;
                 halted = true;
             }
@@ -2416,7 +2883,7 @@ impl Land {
         let stood = self.stood(n, &candidate, &tip)?;
         let new = match stood.standing {
             Standing::Current => {
-                eprintln!(
+                cake_core::redacted_eprintln!(
                     "{n}: its head {} is already one signed commit on {}; not signing again",
                     short(&candidate),
                     self.trunk
@@ -2446,7 +2913,7 @@ impl Land {
         let again = self.hub.view(n)?;
         if again.draft {
             self.mark_ready(n, &again)?;
-            eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
+            cake_core::redacted_eprintln!("{n}: waiting 15 seconds for GitHub to start the checks of the ready pull request");
             self.sleeper.sleep(15);
             self.wait_for_checks(n, &new)?;
         }
@@ -2467,7 +2934,7 @@ impl Land {
         o.state = LANDED.to_string();
         self.rec.landed();
         self.audit_after(n, "merged", &o.head, &new, "");
-        eprintln!("{n}: landed on {}", self.trunk);
+        cake_core::redacted_eprintln!("{n}: landed on {}", self.trunk);
         Ok(())
     }
 
@@ -2498,7 +2965,7 @@ impl Land {
                 && let Err(stop) = self.land_one(o, ahead.map(String::as_str))
             {
                 o.state = stop.state.to_string();
-                o.detail = stop.detail;
+                o.detail = stop.detail.to_string();
                 halted = true;
             }
             // its line is known now: said at once, not at the end of an hour of waiting
@@ -2521,11 +2988,11 @@ impl Land {
 
 /// `cake land --queue` / `--prs`. Prints the lines (or `--json`'s one object); `Ok(false)` when a
 /// pull request stopped, conflicts or was not reached.
-pub fn run(args: &[String]) -> Result<bool> {
+pub fn run(args: &[String], verifier: signed_by::Verifier) -> Result<bool> {
     let rec = std::rc::Rc::new(Recorder::new(args.iter().any(|a| a == "--apply")));
     // a panic still ends the record ("stopped"), then goes on as a panic
     let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_recorded(args, &rec)
+        run_recorded(args, &rec, verifier)
     })) {
         Ok(result) => result,
         Err(panic) => {
@@ -2543,11 +3010,11 @@ fn load_queue(args: &[String]) -> Result<Queue> {
     match (has("--queue"), has("--prs")) {
         (true, true) => bail!("give --queue or --prs, not both; nothing was done"),
         (true, false) => {
-            let file = crate::arg(args, "--queue", "");
+            let file = crate::cli::arg(args, "--queue", "");
             let text = std::fs::read_to_string(&file).with_context(|| format!("read {file}"))?;
             let q = parse_queue(&text).with_context(|| file.clone())?;
             if has("--github-repo") {
-                let named = cake_sign::repo_name(&crate::arg(args, "--github-repo", ""))?;
+                let named = cake_sign::repo_name(&crate::cli::arg(args, "--github-repo", ""))?;
                 if named != q.repo {
                     bail!(
                         "--github-repo {named} is not the queue's repo {}; nothing was done",
@@ -2562,8 +3029,8 @@ fn load_queue(args: &[String]) -> Result<Queue> {
                 bail!("{USAGE}");
             }
             parse_prs(
-                &crate::arg(args, "--github-repo", ""),
-                &crate::arg(args, "--prs", ""),
+                &crate::cli::arg(args, "--github-repo", ""),
+                &crate::cli::arg(args, "--prs", ""),
             )
         }
         (false, false) => bail!("{USAGE}"),
@@ -2580,7 +3047,7 @@ pub fn detach(args: &[String]) -> Result<()> {
         );
     }
     for f in ["--queue", "--prs", "--github-repo"] {
-        crate::valued(args, f)?;
+        crate::cli::valued(args, f)?;
     }
     let queue = load_queue(args)?;
     runs::refuse_if_live(&queue.repo)?;
@@ -2589,7 +3056,11 @@ pub fn detach(args: &[String]) -> Result<()> {
     runs::start_detached()
 }
 
-fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
+fn run_recorded(
+    args: &[String],
+    rec: &std::rc::Rc<Recorder>,
+    verifier: signed_by::Verifier,
+) -> Result<bool> {
     let has = |f: &str| args.iter().any(|a| a == f);
     for f in [
         "--queue",
@@ -2600,9 +3071,10 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--heads-from",
         "--signer",
     ] {
-        crate::valued(args, f)?;
+        crate::cli::valued(args, f)?;
     }
-    let signer = signer_of(&crate::arg(args, "--signer", "git"))?;
+    let signer = signer_of(&crate::cli::arg(args, "--signer", "git"))?;
+    github_signer_pinned(signer, GITHUB_SIGNER_PINNED)?;
     // the flags of the slice landing mean nothing here, and must not be read as agreed to
     for f in [
         "--plan",
@@ -2622,7 +3094,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     let mut queue = load_queue(args)?;
     if has("--at") {
-        pin_heads(&mut queue, &crate::arg(args, "--at", ""))?;
+        pin_heads(&mut queue, &crate::cli::arg(args, "--at", ""))?;
     }
     let apply = has("--apply");
     // one live run per repo, whoever started it: refused before the run has a record. The
@@ -2635,17 +3107,23 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
     }
     // the queue is known: from here the run has a record (`cake runs`)
     rec.begin(&queue.repo, queue.prs.len());
-    let github = crate::github_base(args);
+    let github = crate::cli::land_github_base(args)?;
     let state = if has("--state") {
-        PathBuf::from(crate::arg(args, "--state", ""))
+        PathBuf::from(crate::cli::arg(args, "--state", ""))
     } else {
         default_state(&queue.repo)?
     };
     // the signed commit is pushed to github.com: gh must read and merge there too
     if let Some(host) = other_host(&github, std::env::var("GH_HOST").ok().as_deref()) {
+        let host = cake_core::seal::redact(&host);
         bail!(
             "GH_HOST is {host}: cake land pushes to github.com, and would read the pull requests and merge on {host}. Unset GH_HOST; nothing was done"
         );
+    }
+    // the pinned gh's own configuration must not route its calls elsewhere (a Unix socket, another
+    // API host): checked once, before the first GitHub call
+    if github == "gh" {
+        cake_gh::client::check_gh_config(&crate::cli::account_home()?)?;
     }
     // --heads-from FILE (repeatable): the landing script's record of the heads it landed
     let mut script_heads: Vec<(u64, String)> = vec![];
@@ -2689,12 +3167,16 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
             );
         }
     }
-    // CAKE_LAND_REMOTE (tests only): the URL the clone fetches from and pushes to
-    let url = std::env::var("CAKE_LAND_REMOTE")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
-    let git = Git::open(&state, &url)?;
+    // the one constructor of the remote's URL (`cake_core::seal::remote_url`): the clone fetches
+    // from it and the sealed push goes to it. Only a test build reads CAKE_LAND_REMOTE there;
+    // the packaged binary's remote is GitHub's.
+    let url = cake_core::seal::remote_url(&queue.repo)?;
+    // GitHub signs as the account gh acts as, never with Bobby's pinned key: where his
+    // signature is required, --signer github is refused before anything is signed
+    if signer == Signer::GitHub {
+        github_signer_allowed(&crate::push_policy::Policy::compiled()?, &queue.repo, &url)?;
+    }
+    let git = Git::open(&state, &url, &crate::cli::account_home()?)?;
     let trunks = trunk::trunks(&git.0, "origin", &trunk_name, &trunk_name)?;
     // the checks the trunk's rules require, read from GitHub, never a list kept here
     let rules = Value::Array(cake_gh::read::get_all(
@@ -2744,6 +3226,8 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         rec: rec.clone(),
         signer,
         viewer,
+        verifier,
+        made_here: BTreeSet::new(),
     };
     let prs = land.go(&queue, apply, has("--one-at-a-time"))?;
     let report = Report {
@@ -2754,7 +3238,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         prs,
     };
     if as_json {
-        crate::out(&format!("{}\n", serde_json::to_value(&report)?));
+        crate::cli::out(&format!("{}\n", serde_json::to_value(&report)?));
     } else if !apply {
         // each pull request's line was printed when it was known; the last line of a dry run
         // names the exact command that acts, pinned to the heads this dry run read
@@ -2764,7 +3248,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
             .filter(|o| o.state != LANDED && o.state != ALREADY_LANDED)
             .map(|o| (o.number, o.head.clone()))
             .collect();
-        crate::out(&format!(
+        crate::cli::out(&format!(
             "dry run: nothing was signed, pushed or merged; to act: {}\n",
             apply_command(args, &read)
         ));
@@ -2790,7 +3274,7 @@ mod tests {
         let test = Fixture::new(|fake, sha| {
             fake.set_ref(REPO, "refs/heads/topic", sha);
         });
-        let git = Git(test.path().to_path_buf());
+        let git = Git(test.path().to_path_buf(), test.path().to_path_buf());
         assert!(git.branch_moved(&test.github, "topic", A));
         assert!(!git.branch_moved(&test.github, "topic", &test.sha));
         assert!(git.branch_moved(&test.github, "removed", &test.sha));
@@ -2897,40 +3381,52 @@ mod tests {
         }
     }
 
+    const HEAD: &str = "1111111111111111111111111111111111111111";
+    const OTHER: &str = "2222222222222222222222222222222222222222";
+
     #[test]
     fn the_newest_run_of_each_name_counts_and_an_unknown_conclusion_is_still_read() {
         let v = json!({ "total_count": 3, "check_runs": [
-            { "id": 1, "name": "test", "status": "completed", "conclusion": "success" },
-            { "id": 2, "name": "test", "status": "in_progress", "conclusion": null },
-            { "id": 3, "name": "unit", "status": "completed", "conclusion": "stale" },
+            { "id": 1, "head_sha": HEAD, "name": "test", "status": "completed", "conclusion": "success" },
+            { "id": 2, "head_sha": HEAD, "name": "test", "status": "in_progress", "conclusion": null },
+            { "id": 3, "head_sha": HEAD, "name": "unit", "status": "completed", "conclusion": "stale" },
         ]});
-        let runs = newest_runs(&v).unwrap();
+        let runs = newest_runs(&v, HEAD).unwrap();
         assert_eq!(
             runs,
             [run_of("test", "in_progress", ""), run_of("unit", "completed", "stale")]
-        );
-        // a run GitHub left reading in_progress with a conclusion is finished; one with only a
-        // completed_at is still going
-        let stuck = json!({ "check_runs": [
-            { "id": 4, "name": "nix", "status": "in_progress", "conclusion": "success", "completed_at": "2026-12-15T10:00:00Z" },
-            { "id": 5, "name": "eval", "status": "in_progress", "conclusion": null, "completed_at": "2026-12-15T10:00:00Z" },
-            { "id": 6, "name": "test", "status": "queued", "conclusion": null, "completed_at": null },
-        ]});
-        assert_eq!(
-            newest_runs(&stuck).unwrap(),
-            [run_of("eval", "in_progress", ""), run_of("nix", "completed", "success"), run_of("test", "queued", "")]
-        );
-        assert_eq!(
-            Watch::default().read(&newest_runs(&stuck).unwrap()[1..2], &[]),
-            Watch::default().read(&[run_of("nix", "completed", "success")], &[])
         );
         // stale is not a pass: it stops like a failure, by name
         assert_eq!(
             Watch::default().read(&runs[1..], &[]),
             Reading::Failed("a check failed: unit=stale".to_string())
         );
-        assert!(newest_runs(&json!({ "message": "API rate limit exceeded" })).is_err());
-        assert!(newest_runs(&json!({ "check_runs": [{ "name": "test" }] })).is_err());
+        assert!(newest_runs(&json!({ "message": "API rate limit exceeded" }), HEAD).is_err());
+        assert!(newest_runs(&json!({ "check_runs": [{ "name": "test" }] }), HEAD).is_err());
+    }
+
+    #[test]
+    fn a_check_counts_only_when_completed_and_only_for_the_signed_head() {
+        // conclusion success with status in_progress (cake#372's nix run, 2026-12-15) is not a pass
+        let stuck = json!({ "check_runs": [
+            { "id": 4, "head_sha": HEAD, "name": "nix", "status": "in_progress", "conclusion": "success", "completed_at": "2026-12-15T10:00:00Z" },
+            { "id": 5, "head_sha": HEAD, "name": "eval", "status": "in_progress", "conclusion": null },
+            { "id": 6, "head_sha": HEAD, "name": "test", "status": "queued", "conclusion": null },
+        ]});
+        let runs = newest_runs(&stuck, HEAD).unwrap();
+        assert_eq!(
+            runs,
+            [run_of("eval", "in_progress", ""), run_of("nix", "in_progress", ""), run_of("test", "queued", "")]
+        );
+        assert!(runs.iter().all(|r| r.status != "completed"));
+        // a green run of another commit, or of none named, is not a run of this head
+        let other = json!({ "check_runs": [
+            { "id": 7, "head_sha": OTHER, "name": "test", "status": "completed", "conclusion": "success" },
+            { "id": 8, "name": "unit", "status": "completed", "conclusion": "success" },
+            { "id": 9, "head_sha": HEAD, "name": "eval", "status": "completed", "conclusion": "success" },
+        ]});
+        assert_eq!(newest_runs(&other, HEAD).unwrap(), [run_of("eval", "completed", "success")]);
+        assert_eq!(newest_runs(&other, OTHER).unwrap(), [run_of("test", "completed", "success")]);
     }
 
     #[test]
@@ -3008,6 +3504,7 @@ mod tests {
             parent_on_trunk: true,
             parent_is_tip: false,
             merges_clean: true,
+            own_commit: true,
             verified: true,
         };
         // signed earlier, and another pull request landed since: still current
@@ -3034,6 +3531,12 @@ mod tests {
             },
             Facts {
                 merges_clean: false,
+                ..good.clone()
+            },
+            // GitHub calls it verified, but cake's own check did not find Bobby's key on it:
+            // GitHub's word never makes a head current
+            Facts {
+                own_commit: false,
                 ..good.clone()
             },
         ] {
@@ -3139,15 +3642,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_check_run_without_an_id_fails_the_read_not_drops_the_run() {
+        let v = serde_json::json!({ "check_runs": [
+            { "id": 1, "name": "eval", "status": "completed", "conclusion": "success" },
+            { "name": "test", "status": "completed", "conclusion": "failure" },
+        ]});
+        assert!(newest_runs(&v, HEAD).is_err());
+        let null_id = serde_json::json!({ "check_runs": [
+            { "id": null, "name": "test", "status": "completed", "conclusion": "failure" },
+        ]});
+        assert!(newest_runs(&null_id, HEAD).is_err());
+    }
+
+    #[test]
     fn only_a_cancelled_run_with_annotations_is_asked_why_and_only_the_timeout_text_counts() {
         let v = serde_json::json!({ "check_runs": [
-            { "id": 1, "name": "draft-gate", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
-            { "id": 2, "name": "eval", "conclusion": "cancelled", "output": { "annotations_count": 0 } },
-            { "id": 3, "name": "lint", "conclusion": "success", "output": { "annotations_count": 2 } },
-            { "id": 4, "name": "test", "conclusion": "cancelled", "output": { "annotations_count": 1 } },
-            { "id": 5, "name": "test", "conclusion": "success", "output": { "annotations_count": 0 } },
+            { "id": 1, "name": "draft-gate", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 2, "name": "eval", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 0 } },
+            { "id": 3, "name": "lint", "head_sha": HEAD, "conclusion": "success", "output": { "annotations_count": 2 } },
+            { "id": 4, "name": "test", "head_sha": HEAD, "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+            { "id": 5, "name": "test", "head_sha": HEAD, "conclusion": "success", "output": { "annotations_count": 0 } },
         ]});
-        assert_eq!(cancelled_with_annotations(&v), [(1, "draft-gate".to_string())]);
+        assert_eq!(cancelled_with_annotations(&v, HEAD), [(1, "draft-gate".to_string())]);
+        // a run of another commit is never asked about
+        let other = serde_json::json!({ "check_runs": [
+            { "id": 9, "name": "draft-gate", "head_sha": "f".repeat(40), "conclusion": "cancelled", "output": { "annotations_count": 1 } },
+        ]});
+        assert!(cancelled_with_annotations(&other, HEAD).is_empty());
         let t = serde_json::json!([{ "message": "The job running on runner nix-eval-2 has exceeded the maximum execution time of 2 minutes." }]);
         assert!(is_job_timeout(&t));
         assert!(!is_job_timeout(&serde_json::json!([{ "message": "The operation was canceled." }])));
@@ -3377,8 +3898,6 @@ mod tests {
         // no `(#7)`: GitHub's squash adds the number to this subject itself
         assert_eq!(message("Fix it", "- one\n- two\n"), "Fix it\n\n- one\n- two\n");
         assert_eq!(message("Fix it", ""), "Fix it\n");
-        assert!(has_signature("tree x\nparent y\ngpgsig -----BEGIN\n more\n\nmessage\n"));
-        assert!(!has_signature("tree x\nparent y\n\ngpgsig in the message\n"));
         assert_eq!(merged_of(Some(0), &format!("{A}\n")), Some(Merged::Clean(A.to_string())));
         assert_eq!(
             merged_of(Some(1), &format!("{A}\na.txt\nb.txt\n")),
@@ -3431,6 +3950,243 @@ mod tests {
         assert_eq!(signer_of("github").unwrap(), Signer::GitHub);
         assert!(signer_of("GitHub").is_err());
         assert!(signer_of("").is_err());
+        // a release build (no key pinned for GitHub's account) refuses --signer github
+        let e = format!("{:#}", github_signer_pinned(Signer::GitHub, false).unwrap_err());
+        assert!(e.contains("needs pinned key"), "{e}");
+        assert!(github_signer_pinned(Signer::Git, false).is_ok());
+        assert!(github_signer_pinned(Signer::GitHub, true).is_ok());
+    }
+
+    #[test]
+    fn github_signs_nowhere_the_push_policy_requires_a_signature() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = |r: &str| format!("https://github.com/{r}.git");
+        for repo in ["empathic/clax", "Empathic/Other"] {
+            let e = format!("{:#}", github_signer_allowed(&p, repo, &url(repo)).unwrap_err());
+            assert!(e.contains("signature required from bobby") && e.contains("--signer git"), "{e}");
+        }
+        // the name is fine, but the remote it would push to is one the policy covers
+        let e = github_signer_allowed(&p, "bdelanghe/cake", &url("empathic/clax")).unwrap_err();
+        assert!(format!("{e:#}").contains("signature required"), "{e:#}");
+        github_signer_allowed(&p, "bdelanghe/cake", &url("bdelanghe/cake")).unwrap();
+    }
+
+    /// The restack's one push: an unsigned restacked head (what `reparent_onto` makes) never
+    /// reaches a remote where a signature is required (the remote's branch stays where it was),
+    /// and is sent, on the lease, where none is. This catches removing the check from the one
+    /// function that pushes a restacked head.
+    #[test]
+    fn a_restack_push_never_sends_an_unsigned_head_where_a_signature_is_required() {
+        let d = tempfile::tempdir().unwrap();
+        let (origin, clone) = (d.path().join("origin"), d.path().join("clone"));
+        let g = |dir: &Path, a: &[&str]| -> String {
+            let o = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+            String::from_utf8(o.stdout).unwrap().trim().to_string()
+        };
+        std::fs::create_dir_all(&origin).unwrap();
+        g(&origin, &["init", "-q", "-b", "main"]);
+        g(&origin, &["commit", "-q", "--allow-empty", "-m", "below"]);
+        g(&origin, &["branch", "cake/two"]);
+        let was = g(&origin, &["rev-parse", "refs/heads/cake/two"]);
+        g(d.path(), &["clone", "-q", &origin.display().to_string(), &clone.display().to_string()]);
+        g(&clone, &["commit", "-q", "--allow-empty", "-m", "restacked, unsigned"]);
+        let new = g(&clone, &["rev-parse", "HEAD"]);
+        let at = || g(&origin, &["rev-parse", "refs/heads/cake/two"]);
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = origin.display().to_string();
+        let push = trunk::Push { remote: "origin", branch: "cake/two", lease: &was, source: &new };
+        for repo in ["empathic/clax", "Empathic/Other"] {
+            let e = restack_push(&clone, d.path(), &p, repo, &url, &push, &["main"], 3, || {
+                bail!("no gpgsig header")
+            })
+            .unwrap_err();
+            let e = format!("{e:#}");
+            assert!(e.contains("signature required from bobby") && e.contains("nothing was pushed"), "{e}");
+            assert_eq!(at(), was, "{repo}: an unsigned restacked head reached the remote");
+        }
+        restacked_may_push(&p, "o/r", &url, &new, || {
+            panic!("the Verifier is asked only where a signature is required")
+        })
+        .unwrap();
+        restack_push_to(&clone, d.path(), &url, &push, &["main"], 3).unwrap();
+        assert_eq!(at(), new);
+    }
+
+    /// A stop's detail (`stopped`) is redacted where it is made, so neither its printed line nor
+    /// its run record carries a URL's userinfo.
+    #[test]
+    fn a_stop_is_recorded_and_printed_without_userinfo() {
+        let s = stopped("GET /x -> 500: see https://user:secret@h.invalid/y");
+        assert!(!s.detail.contains("user:secret") && s.detail.contains("h.invalid/y"), "{}", s.detail);
+        // every way a stop is made, and every way it is shown or kept: Display, Debug, the
+        // outcome's detail, the error a stop becomes, and the audit line on disk
+        let url = "https://user:secret@h.invalid/y";
+        let made = [
+            stopped(format!("fetch {url} failed")),
+            acting(format!("merge on {url} refused")),
+            Stop::from(anyhow::anyhow!("git push {url}: denied")),
+            Stop {
+                state: STOPPED,
+                detail: cake_core::seal::Redacted::new(format!("conflicts onto {url}")),
+                acting: false,
+            },
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("land-audit.txt");
+        for s in &made {
+            let shown = [
+                format!("{}", s.detail),
+                format!("{s:?}"),
+                s.detail.to_string(),
+                format!("{:#}", anyhow::anyhow!("{}", s.detail)),
+            ];
+            for t in &shown {
+                assert!(!t.contains("secret") && t.contains("h.invalid/y"), "{t}");
+            }
+        }
+        append_text(&log, &format!("stopped: {url}")).unwrap();
+        let kept = std::fs::read_to_string(&log).unwrap();
+        assert!(!kept.contains("secret") && kept.contains("h.invalid/y"), "{kept}");
+    }
+
+    /// A git error carrying a URL with its userinfo (in the arguments, or in what git said) is
+    /// printed without it: from the landing's own git (`Git::ok`, `Git::raw`) and from the
+    /// restack path's sealed reads (`cake_core::tree`).
+    #[test]
+    fn a_git_error_never_prints_a_urls_userinfo() {
+        let d = tempfile::tempdir().unwrap();
+        let secret = "https://user:secret@host.invalid/x";
+        let g = Git::open(&d.path().join("state"), "https://github.com/o/r.git", d.path()).unwrap();
+        let e = format!("{:#}", g.ok(&["cat-file", "-t", secret]).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
+        let e = format!("{:#}", g.is_ancestor(secret, secret).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
+        // the restack path: its reads of the caller's repository go through the sealed tree git
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let o = Command::new("git").arg("-C").arg(&repo).args(["init", "-q"]).output().unwrap();
+        assert!(o.status.success());
+        let e = format!("{:#}", cake_core::tree::sealed_rev(&repo, secret).unwrap_err());
+        assert!(!e.contains("user:secret") && e.contains("host.invalid/x"), "{e}");
+    }
+
+    /// The landing's state clone holds only what `init` and `remote add origin` wrote. A hooks
+    /// path, a `url.*.insteadOf`, a merge driver, an include or a graft file written into it by
+    /// anything else refuses before any git runs in it (each names a program that would write a
+    /// marker; the marker is absent), at `open` and at every call after; a clean clone passes.
+    #[test]
+    fn a_state_clone_with_configuration_of_its_own_refuses_before_any_git_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        let url = "https://github.com/o/r.git";
+        let marker = d.path().join("marker");
+        let script = d.path().join("run.sh");
+        std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hooks = d.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        for h in ["reference-transaction", "post-checkout", "pre-auto-gc"] {
+            std::fs::copy(&script, hooks.join(h)).unwrap();
+        }
+        let included = d.path().join("included");
+        std::fs::write(&included, format!("[core]\n\tfsmonitor = {}\n", script.display())).unwrap();
+        let set = |clone: &Path, k: &str, v: &str| {
+            let o = Command::new("git")
+                .args(["config", "--file"])
+                .arg(clone.join("config"))
+                .args([k, v])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        };
+        let cases: [(&str, &str, String); 5] = [
+            ("core.hookspath", "core.hooksPath", hooks.display().to_string()),
+            ("url.https://evil.invalid/.insteadof", "url.https://evil.invalid/.insteadOf", "https://github.com/".to_string()),
+            ("merge.x.driver", "merge.x.driver", script.display().to_string()),
+            ("include.path", "include.path", included.display().to_string()),
+            ("info/grafts", "", String::new()),
+        ];
+        for (i, (named, key, value)) in cases.iter().enumerate() {
+            let state = d.path().join(format!("state-{i}"));
+            std::fs::create_dir_all(&state).unwrap();
+            // a clean clone passes, made and opened again
+            let g = Git::open(&state, url, home).unwrap();
+            Git::open(&state, url, home).unwrap();
+            let tree = g.ok(&["mktree"]).unwrap();
+            g.ok(&["update-ref", "refs/cake-land/seen/x", &tree]).unwrap();
+            let clone = state.join("clone");
+            if key.is_empty() {
+                std::fs::create_dir_all(clone.join("info")).unwrap();
+                std::fs::write(clone.join("info/grafts"), format!("{tree}\n")).unwrap();
+            } else {
+                set(&clone, key, value);
+            }
+            for e in [
+                Git::open(&state, url, home).map(|_| ()).unwrap_err(),
+                g.ok(&["update-ref", "refs/cake-land/seen/y", &tree]).map(|_| ()).unwrap_err(),
+                g.fetch_trunk("main").map(|_| ()).unwrap_err(),
+            ] {
+                let e = format!("{e:#}");
+                assert!(
+                    e.contains(&format!("`{named}`")) && e.contains("nothing was run"),
+                    "{named}: {e}"
+                );
+            }
+            assert!(!marker.exists(), "{named}: a program the clone named ran");
+            assert!(!clone.join("refs/cake-land/seen/y").exists(), "{named}: git ran in the clone");
+        }
+    }
+
+    /// The plan queue's merge needs Bobby's merge signature wherever the push policy requires a
+    /// signature, not only under the `empathic` literal, and wherever GitHub's answer is missing,
+    /// failed or names such a repository.
+    #[test]
+    fn a_plan_merge_needs_bobbys_signature_wherever_a_signature_is_required() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let ok = json!({ "base": { "repo": { "full_name": "bdelanghe/cake" } } });
+        assert!(!merge_needs_bobbys_signature(&p, "bdelanghe/cake", None));
+        assert!(!merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&ok))));
+        assert!(merge_needs_bobbys_signature(&p, "empathic/clax", None));
+        assert!(merge_needs_bobbys_signature(&p, "Empathic/clax", Some(Ok(&ok))));
+        assert!(merge_needs_bobbys_signature(&p, "not a repo", None));
+        let moved = json!({ "base": { "repo": { "full_name": "empathic/clax" } } });
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&moved))));
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Ok(&json!({})))));
+        let failed = anyhow::anyhow!("GET failed");
+        assert!(merge_needs_bobbys_signature(&p, "bdelanghe/cake", Some(Err(&failed))));
+    }
+
+    /// A restacked head is pushed where a signature is required only if the Verifier passes it:
+    /// an unsigned head (what `reparent_onto` makes) is refused there, by name or by URL, and
+    /// the Verifier is not asked where no signature is required.
+    #[test]
+    fn a_restacked_unsigned_head_is_never_pushed_where_a_signature_is_required() {
+        let p = crate::push_policy::Policy::compiled().unwrap();
+        let url = |r: &str| format!("https://github.com/{r}.git");
+        let unsigned = || -> Result<()> { bail!("no gpgsig header") };
+        for (repo, to) in [("empathic/clax", "empathic/clax"), ("bdelanghe/cake", "empathic/clax")] {
+            let e = format!(
+                "{:#}",
+                restacked_may_push(&p, repo, &url(to), "abc1234", unsigned).unwrap_err()
+            );
+            assert!(e.contains("signature required from bobby") && e.contains("nothing was pushed"), "{e}");
+            assert!(e.contains("no gpgsig header"), "{e}");
+        }
+        restacked_may_push(&p, "empathic/clax", &url("empathic/clax"), "abc1234", || Ok(())).unwrap();
+        restacked_may_push(&p, "bdelanghe/cake", &url("bdelanghe/cake"), "abc1234", || {
+            panic!("the Verifier is asked only where a signature is required")
+        })
+        .unwrap();
     }
 
     #[test]

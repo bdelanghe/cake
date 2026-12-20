@@ -107,6 +107,8 @@ impl Delegated {
             std::fs::create_dir_all(p)?;
         }
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.receipts)?;
+        // redacted: a persisted receipt never holds a URL's userinfo
+        let line = cake_core::seal::redacted_json(&line);
         f.write_all(format!("{line}\n").as_bytes())?;
         f.sync_all()?;
         Ok(())

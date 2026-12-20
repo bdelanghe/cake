@@ -412,8 +412,44 @@ fn reason_first(e: &anyhow::Error) -> String {
     }
 }
 
+/// A test build only may run chitin (or a stand-in for cake) by the name it was given; a release
+/// build has no pinned chitin yet (chitin#273).
+const SIGNED_TEST_BUILD: bool = cfg!(any(test, feature = "test-signers"));
+
+/// What a serve's cake child gets back (`cake_self`): the account's state, the stand-ins and
+/// targets, the token and host its send and land need, and the caller's toolchain (`PATH`,
+/// cargo's and rustup's homes, offline mode, `TMPDIR`): a bake runs the caller's cargo, found on
+/// `PATH` (`cake_core::cargo`), and the child's git, gh and ssh are the pinned ones whatever
+/// `PATH` says. No `GIT_*`.
+const SIGNED_PASS: &[&str] = &[
+    "PATH", "TMPDIR", "CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_NET_OFFLINE",
+    "HOME", "USER", "XDG_STATE_HOME", "RUNS_DIR", "SSH_AUTH_SOCK", "CHITIN_STATE_DIR", "CAKE_CHITIN", "CAKE_GH",
+    "CAKE_GITHUB", "CAKE_LAND_REMOTE", "CAKE_TARGETS", "CAKE_MIRRORS", "CAKE_NAMES_DIR", "CAKE_HEAD_BAKERS",
+    "CAKE_VOID_APPROVALS", "CAKE_HUB_KEY_FILE", "CAKE_HUB_KEY", "GH_TOKEN", "GH_HOST",
+];
+
+/// The command for a program that is not git: this cake's own executable runs again as
+/// `cake_self(SIGNED_PASS)`; anything else is chitin, which only a test build runs (by the name
+/// given), and a release build refuses with `needs pinned chitin`, before any process starts.
+fn other_program(prog: &str, me: Option<&Path>, test_build: bool) -> Result<Command> {
+    if me.is_some_and(|m| m == Path::new(prog)) {
+        return cake_core::pinned_tools::cake_self(SIGNED_PASS);
+    }
+    cake_core::pinned_tools::chitin_for_tests(prog, test_build)
+}
+
 fn run(dir: &Path, prog: &str, args: &[&str]) -> Result<String> {
-    let o = Command::new(prog)
+    let mut c = match prog {
+        // git is the pinned one, sealed, with the pinned gh as its one credential helper and the
+        // pinned ssh (`cake_core::pinned_tools::transport_git`)
+        // and the target clone's own configuration is checked first (`git_guard`)
+        "git" => cake_core::git_guard::checked_transport_git(dir, &crate::cli::account_home()?)?,
+        // the other programs signed serve runs are this cake (`cake`: the running binary's own
+        // path) and chitin (`CAKE_CHITIN`, else chitin on PATH), as main names them; neither is
+        // git, gh or ssh, and both need the caller's environment (chitin's socket, cake's state)
+        _ => other_program(prog, std::env::current_exe().ok().as_deref(), SIGNED_TEST_BUILD)?,
+    };
+    let o = c
         .current_dir(dir)
         .args(args)
         .output()
@@ -777,7 +813,7 @@ fn wip_of(t: &Target, repo: &str) -> Result<WipPush> {
     // into the object store when the clone lacks it (FETCH_HEAD, no ref), and must be the one read.
     let have = |c: &str| run(&t.clone, "git", &["cat-file", "-e", &format!("{c}^{{commit}}")]).is_ok();
     if !have(&was) {
-        run(&t.clone, "git", &["fetch", "-q", "origin", &format!("refs/heads/{branch}")])?;
+        run(&t.clone, "git", &cake_core::git_guard::fetch(&["-q", "origin", &format!("refs/heads/{branch}")]))?;
         let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?.trim().to_string();
         if fetched != was {
             bail!("origin's {branch} moved while it was read ({was}, then {fetched}), so there is no plan order");
@@ -861,7 +897,7 @@ fn push_wip(t: &Target, w: &WipPush, default: &str, from: &str) -> Result<String
     run(
         &t.clone,
         "git",
-        &["fetch", "-q", "origin", &format!("refs/heads/{branch}")],
+        &cake_core::git_guard::fetch(&["-q", "origin", &format!("refs/heads/{branch}")]),
     )?;
     let fetched = run(&t.clone, "git", &["rev-parse", "FETCH_HEAD"])?
         .trim()
@@ -942,7 +978,13 @@ fn branch_of(t: &Target, slice: &str, baked: &Value, own: Own) -> Result<Branch>
     let base = plan_base(t)?;
     let was_signed = was
         .as_deref()
-        .is_some_and(|w| crate::signed_commits::is_signed_copy(&t.clone, w, &commit, &base));
+        .is_some_and(|w| {
+            // cake's own check (Bobby's pinned key, the rehashed object); a check that cannot be
+            // made counts nothing as signed
+            crate::signature_check().is_ok_and(|check| {
+                crate::signed_commits::is_signed_copy(&check, &t.clone, w, &commit, &base)
+            })
+        });
     let (requests_sha256, effects, acts) = own;
     Ok(Branch {
         slice: slice.into(),
@@ -1657,7 +1699,7 @@ fn have_commit(clone: &Path, c: &str) -> Result<()> {
         let _ = run(
             clone,
             "git",
-            &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", c],
+            &cake_core::git_guard::fetch(&["-q", "--no-tags", "origin", c]),
         );
         if commit(c).is_none() {
             bail!(
@@ -1827,13 +1869,15 @@ fn send_slice(
     let cut = cake_core::cut::Cut::load(&std::fs::read_to_string(&t.plan)?)
         .with_context(|| format!("read plan {}", t.plan.display()))?;
     // the kept commit, signed now (this is Bobby's order), and every commit it adds on the plan's
-    // base verified as signed before anything is pushed: never an unsigned fallback
+    // base verified by cake's own check (Bobby's pinned key) before anything is pushed: never an
+    // unsigned fallback
     let base = plan_base(t)?;
-    let signed = crate::signed_commits::sign(&t.clone, &k.commit, &base)?;
-    crate::signed_commits::require_signed(&t.clone, &signed, &base)?;
+    let check = crate::signature_check()?;
+    let signed = crate::signed_commits::sign(&check, &t.clone, &k.commit, &base)?;
+    crate::signed_commits::require_signed(&check, &t.clone, &signed, &base)?;
     // what the push expects origin to hold, and what it pushes
     let (lease, source) = (k.was.as_deref().unwrap_or(""), &signed);
-    let push = cake_core::trunk::push_args(
+    let push = cake_core::trunk::named_push_args(
         "signed-serve",
         &cake_core::trunk::Push {
             remote: "origin",
@@ -2066,6 +2110,16 @@ pub fn serve_once(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_serve_refuses_chitin_in_a_release_build() {
+        let e = super::other_program("chitin", None, false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+        assert!(super::other_program("chitin", None, true).is_ok());
+        // not this executable's path, so a release build never runs a cake of another name
+        let e = super::other_program("/x/cake", Some(std::path::Path::new("/y/cake")), false).unwrap_err().to_string();
+        assert!(e.contains("needs pinned chitin"), "{e}");
+    }
+
     use super::*;
 
     fn sha() -> String {

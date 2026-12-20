@@ -42,22 +42,46 @@ fn settings() -> Result<UserSettings> {
     Ok(UserSettings::from_config_and_home_dir(config, None)?)
 }
 
+/// The common git directory of `repo` (a worktree root, a directory inside one, or a git
+/// directory), read from the files git itself keeps, without running git: the nearest `.git`
+/// directory; or a `.git` file's `gitdir:` (a linked worktree), then that directory's
+/// `commondir`; or `repo` itself when it is a git directory (`HEAD` and `objects`), then its
+/// `commondir` when it has one.
+fn common_git_dir(repo: &Path) -> Result<PathBuf> {
+    let common = |gd: PathBuf| -> PathBuf {
+        match std::fs::read_to_string(gd.join("commondir")) {
+            Ok(c) if Path::new(c.trim()).is_absolute() => PathBuf::from(c.trim()),
+            Ok(c) => gd.join(c.trim()),
+            Err(_) => gd,
+        }
+    };
+    let repo = std::fs::canonicalize(repo).with_context(|| format!("open {}", repo.display()))?;
+    for dir in repo.ancestors() {
+        let dot = dir.join(".git");
+        if dot.is_dir() {
+            return Ok(dot);
+        }
+        if dot.is_file() {
+            let text = std::fs::read_to_string(&dot).with_context(|| format!("read {}", dot.display()))?;
+            let gd = text
+                .strip_prefix("gitdir:")
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .with_context(|| format!("{} names no gitdir", dot.display()))?;
+            let gd = if Path::new(gd).is_absolute() { PathBuf::from(gd) } else { dir.join(gd) };
+            return Ok(common(gd));
+        }
+        if dir.join("HEAD").is_file() && dir.join("objects").is_dir() {
+            return Ok(common(dir.to_path_buf()));
+        }
+    }
+    Err(anyhow!("locate the git dir: {} is in no git repository", repo.display()))
+}
+
 impl Jj {
     /// Open the git repo at `repo` (a worktree root or a .git dir) as a jj repo, read-only in effect.
     pub fn open(repo: &Path) -> Result<Jj> {
-        let git_dir = if repo.join(".git").is_dir() {
-            repo.join(".git")
-        } else {
-            // a linked worktree has a .git file; ask the common dir
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(repo)
-                .args(["rev-parse", "--git-common-dir"])
-                .output()
-                .context("locate the git dir")?;
-            let p = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-            if p.is_absolute() { p } else { repo.join(p) }
-        };
+        let git_dir = common_git_dir(repo)?;
         // jj is initialised in a temp dir, so a relative git dir (`--repo .`) would point at it
         let git_dir = std::fs::canonicalize(&git_dir)
             .with_context(|| format!("open {}", git_dir.display()))?;
