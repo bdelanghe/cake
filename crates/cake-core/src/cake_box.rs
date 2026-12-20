@@ -333,16 +333,14 @@ fn home_checks(log: &mut File, sha: &str, repo: &Path, out: &Path) -> Result<i32
     let work = tempfile::tempdir()?;
     let checkout = work.path().join("checkout");
     let runner_temp = tempfile::tempdir()?;
-    let clone = Command::new("git")
-        .args(["clone", "--quiet", "--shared", "--no-checkout"])
-        .arg(repo)
-        .arg(&checkout)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?)
-        .status()
-        .context("clone home.git")?;
-    ensure!(clone.success(), "clone home.git failed: {clone}");
+    // a fresh repository that fetches the one commit through git_guard's one fetch wrapper (no
+    // submodule recursion), by the pinned git, rather than a clone
+    std::fs::create_dir(&checkout).context("make the checkout directory")?;
+    tree::git(&checkout, &["init", "--quiet"], &[], None).context("init the checkout")?;
+    let source = repo.to_str().context("home.git's path is not UTF-8")?;
+    tree::git(&checkout, &crate::git_guard::fetch(&["--quiet", "--no-tags", source, &commit]), &[], None)
+        .context("fetch the commit from home.git")?;
+    writeln!(log, "fetched {commit}")?;
     tree::git(
         &checkout,
         &["checkout", "--quiet", "--detach", &commit],
@@ -473,6 +471,35 @@ mod tests {
             assert!(worker(out.path(), &worker_args).is_err());
         }
         assert!(!out.path().join("job.log").exists());
+    }
+
+    #[test]
+    fn home_checks_fetch_the_commit_and_run_its_check_script() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let ids: &[(&str, &str)] = &[
+            ("GIT_AUTHOR_NAME", "t"),
+            ("GIT_AUTHOR_EMAIL", "t@t"),
+            ("GIT_COMMITTER_NAME", "t"),
+            ("GIT_COMMITTER_EMAIL", "t@t"),
+        ];
+        tree::git(src.path(), &["init", "--quiet", "--bare"], &[], None)?;
+        let work = tempfile::tempdir()?;
+        tree::git(work.path(), &["init", "--quiet"], &[], None)?;
+        tree::git(work.path(), &["commit", "--quiet", "--allow-empty", "-m", "base"], ids, None)?;
+        let script = work.path().join(".github/workflows-nix/run");
+        std::fs::create_dir_all(&script)?;
+        std::fs::write(script.join("prove-checks.sh"), "echo checked \"$ONLY_TOUCHED\"\nexit 0\n")?;
+        tree::git(work.path(), &["add", "."], &[], None)?;
+        tree::git(work.path(), &["commit", "--quiet", "-m", "checks"], ids, None)?;
+        let sha = tree::rev(work.path(), "HEAD")?;
+        let dest = format!("{sha}:refs/heads/scratch/t");
+        tree::git(work.path(), &[trunk::PUSH_VERB, "--quiet", src.path().to_str().unwrap(), &dest], &[], None)?;
+        let out = tempfile::tempdir()?;
+        run_job(out.path(), "fetched", |log| home_checks(log, &sha, src.path(), out.path()))?;
+        let status = job_status(out.path(), "fetched")?;
+        assert!(status.starts_with("fetched: exit 0\n"), "{status}");
+        assert!(status.contains("checked HEAD^1"), "{status}");
+        Ok(())
     }
 
     #[test]

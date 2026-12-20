@@ -700,7 +700,7 @@ fn every_signing_module_git_checks_the_repository_configuration_first() {
 fn every_child_process_output_reaches_the_terminal_only_redacted() {
     // (file, `.status()` count, `.spawn()` count, why)
     const NAMED: &[(&str, usize, usize, &str)] = &[
-        ("crates/cake-core/src/cake_box.rs", 1, 0, "the box worker's own run of the caller's command: stdout and stderr go to the run's log file, never cake's terminal"),
+        ("crates/cake-core/src/cake_box.rs", 2, 0, "the box worker's own run of the caller's command, and home-checks' run of home's check script: stdout and stderr go to the run's log file, never cake's terminal"),
         ("crates/cake-core/src/cargo.rs", 0, 1, "the quick check's cargo: stdout and stderr piped, read by cake"),
         ("crates/cake-core/src/check.rs", 1, 1, "the check's child pipes stdout and stderr; the status is `kill` of its group, stderr to /dev/null, which prints nothing"),
         ("crates/cake-core/src/signed_by.rs", 0, 1, "ssh-keygen -Y verify: stdout and stderr piped"),
