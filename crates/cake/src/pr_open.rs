@@ -61,6 +61,9 @@ pub struct PushOpts<'a> {
     pub apply: bool,
     /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
     pub push_policy: Option<&'a str>,
+    /// the local ref whose commit is pushed; `None` is the local branch `head`. `cake queue
+    /// drain` names the queued ref here, so no local branch is made or moved
+    pub source: Option<&'a str>,
 }
 
 impl<'a> Opts<'a> {
@@ -74,6 +77,7 @@ impl<'a> Opts<'a> {
             base: self.base,
             apply: self.apply,
             push_policy: self.push_policy,
+            source: None,
         }
     }
 }
@@ -218,11 +222,16 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     if refs.branch(o.base)?.is_none() {
         bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
     }
-    let local = git(
-        o.repo,
-        &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", o.head)],
-    )
-    .map_err(|_| anyhow::anyhow!("{what}: no local branch {}; nothing was sent", o.head))?;
+    let from = match o.source {
+        Some(r) => r.to_string(),
+        None => format!("refs/heads/{}", o.head),
+    };
+    if !from.starts_with("refs/") || from.contains(char::is_whitespace) {
+        bail!("{what}: `{from}` is not a full ref name; nothing was sent");
+    }
+    let local = git(o.repo, &["rev-parse", "--verify", &format!("{from}^{{commit}}")]).map_err(
+        |_| anyhow::anyhow!("{what}: no local {from} for {}; nothing was sent", o.head),
+    )?;
     let there = refs.branch(o.head)?;
     let plain = match there.as_deref() {
         Some(t) if t == local => None,
@@ -322,6 +331,29 @@ impl Checked<'_> {
             commit: local,
         })
     }
+}
+
+/// The commit `remote` holds on `branch`, read the way the push half reads it; `None`: it has no
+/// such branch. Nothing is sent. `cake queue drain` reads the head it must not move with this.
+pub fn remote_branch(repo: &Path, remote: &str, github: &str, branch: &str) -> Result<Option<String>> {
+    cake_core::trunk::refuse::<&str>("remote branch", branch, &[])?;
+    RemoteRefs::new(remote, github, |args: &[&str]| git_remote(repo, args)).branch(branch)
+}
+
+/// Whether `old` is an ancestor of `new` in `repo`: `Some(false)` is git's own "no", and `None`
+/// is any other failure (a commit the clone does not hold), which is not an answer.
+pub fn ancestor(repo: &Path, old: &str, new: &str) -> Result<Option<bool>> {
+    let o = cake_core::pinned_tools::account_git()?
+        .arg("-C")
+        .arg(repo)
+        .args(["merge-base", "--is-ancestor", old, new])
+        .stdin(Stdio::null())
+        .output()?;
+    Ok(match o.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    })
 }
 
 /// `cake pr push`: the push half alone. Dry unless `apply`.
@@ -428,6 +460,7 @@ mod tests {
     #[test]
     fn pr_push_reads_base_and_head_with_rest() {
         let test = Fixture::new(|fake, sha| {
+            source: None,
             fake.set_ref(REPO, "refs/heads/main", sha);
             fake.set_ref(REPO, "refs/heads/topic/child", sha);
         });

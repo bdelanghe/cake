@@ -2250,6 +2250,7 @@ fn cake_main() -> Result<()> {
                 base: &base,
                 apply,
                 push_policy: None,
+                source: None,
             })?;
             let pushed = if apply { "pushed" } else { "would push" };
             match &out.push {
@@ -2451,10 +2452,10 @@ fn cake_main() -> Result<()> {
             if as_json {
                 show(json!({"head": head, "pinned": !pins.is_empty(), "pins": pins}));
             } else if pins.is_empty() {
-                println!("not pinned: no intent and no Codex PASS or REFUSED names {head}");
+                cake_core::redacted_println!("not pinned: no intent and no Codex PASS or REFUSED names {head}");
             } else {
                 for p in &pins {
-                    println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
+                    cake_core::redacted_println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
                 }
             }
         }
