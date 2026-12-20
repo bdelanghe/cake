@@ -2452,7 +2452,7 @@ fn cake_main() -> Result<()> {
             if as_json {
                 show(json!({"head": head, "pinned": !pins.is_empty(), "pins": pins}));
             } else if pins.is_empty() {
-                cake_core::redacted_println!("not pinned: no intent and no Codex PASS or REFUSED names {head}");
+                cake_core::redacted_println!("not pinned: no intent and no Codex verdict names {head}");
             } else {
                 for p in &pins {
                     cake_core::redacted_println!("pinned: {} names {head}: {}", p.kind.text(), p.file.display());
