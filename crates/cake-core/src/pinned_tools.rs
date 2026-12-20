@@ -493,15 +493,15 @@ pub fn sealed_gh_at(gh_path: &Path, home: &Path) -> Result<Command> {
 }
 
 /// The ssh-keygen the signature check runs, as a bare [`Command`] (the caller seals its
-/// environment). In a release build `program` must be [`crate::signed_by::SSH_KEYGEN`], the one
+/// environment). In a release build `program` must be [`crate::signed_by::ssh_keygen`], the one
 /// exact path, or this refuses; a test build lets a test name a stand-in.
 pub fn ssh_keygen_command(program: &Path) -> Result<Command> {
     #[cfg(not(any(test, feature = "test-tools")))]
-    if program != Path::new(crate::signed_by::SSH_KEYGEN) {
+    if program != Path::new(crate::signed_by::ssh_keygen()) {
         bail!(
             "ssh-keygen: {} is not {}; the signature check runs that one path only",
             program.display(),
-            crate::signed_by::SSH_KEYGEN
+            crate::signed_by::ssh_keygen()
         );
     }
     Ok(Command::new(program))

@@ -199,7 +199,7 @@ fn github_base(args: &[String]) -> String {
 }
 
 /// The one signature check (`cake_core::signed_by`): the commit read in-process (no git program),
-/// ssh-keygen by its one exact path (`signed_by::SSH_KEYGEN`, never PATH), the account's home
+/// ssh-keygen by its one exact path (`signed_by::ssh_keygen()`, never PATH), the account's home
 /// from the password database, and Bobby's git signing key compiled in (approvers.rs).
 fn signature_check() -> Result<cake_core::signed_by::Verifier> {
     cake_core::signed_by::Verifier::new(account_home()?, approvers::git_signer()?)

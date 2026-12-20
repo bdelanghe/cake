@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use cake_core::signed_by::{Key, SSH_KEYGEN, Verifier};
+use cake_core::signed_by::{Key, Verifier, ssh_keygen};
 
 struct World {
     _d: tempfile::TempDir,
@@ -64,7 +64,7 @@ impl World {
     /// A throwaway ed25519 key: its private key file and its pinned form under `principal`.
     fn key(&self, name: &str, principal: &str) -> (PathBuf, Key) {
         let file = self.dir.join(name);
-        let ok = Command::new(SSH_KEYGEN)
+        let ok = Command::new(ssh_keygen())
             .args(["-q", "-t", "ed25519", "-N", "", "-C", name, "-f"])
             .arg(&file)
             .status()
@@ -72,7 +72,7 @@ impl World {
         assert!(ok.success());
         let line = std::fs::read_to_string(file.with_extension("pub")).unwrap();
         let w: Vec<&str> = line.split_whitespace().collect();
-        let o = Command::new(SSH_KEYGEN)
+        let o = Command::new(ssh_keygen())
             .args(["-l", "-E", "sha256", "-f"])
             .arg(file.with_extension("pub"))
             .output()
@@ -104,7 +104,7 @@ impl World {
                 "-c",
                 &format!("user.signingkey={}", key.display()),
                 "-c",
-                &format!("gpg.ssh.program={SSH_KEYGEN}"),
+                &format!("gpg.ssh.program={}", ssh_keygen()),
                 "commit-tree",
                 "-S",
                 "-m",
@@ -240,7 +240,7 @@ impl World {
         // exits 0), so a second signing would read back the first signature
         let sig = file.with_file_name(format!("payload-{namespace}.sig"));
         let _ = std::fs::remove_file(&sig);
-        let ok = Command::new(SSH_KEYGEN)
+        let ok = Command::new(ssh_keygen())
             .args(["-Y", "sign", "-n", namespace, "-f"])
             .arg(key)
             .arg(&file)
