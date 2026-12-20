@@ -1,0 +1,416 @@
+//! The repository's own configuration, held off every git call of the land and restack paths.
+//!
+//! The pinned git is sealed (`pinned_tools::sealed_git`): no system or global configuration and
+//! none of the caller's environment. The repository's own `config` is still read, and it can name
+//! programs git runs (a hooks path, an fsmonitor, a merge driver, a textconv, an ssh command, a
+//! signing key command) or send a transport elsewhere (`url.*.insteadOf`, `http.*`, `protocol.*`,
+//! an `include.path` that brings any of these in). Two parts close that:
+//!
+//! 1. [`args`]: `-c` options every such call carries, over whatever the repository says (`-c`
+//!    wins over the repository's file): no hooks, no fsmonitor, no askpass, no signing key
+//!    command, no attributes file, no alternate refs command, no automatic gc or maintenance, the
+//!    pinned ssh, and only the transports the call needs (https; a local path where the call
+//!    fetches from one; ssh with the pinned ssh where it fetches from the caller's own remote).
+//!    [`pinned_tools::git_env`] adds `GIT_ATTR_NOSYSTEM` and `GIT_GRAFT_FILE=/dev/null`.
+//! 2. A check, before any git runs in the repository, of the repository's own file, read by the
+//!    pinned git with `config --file <gitdir>/config --no-includes --null --list` (which runs no
+//!    program) and judged here. cake's own state clone ([`check_state_clone`]) may hold only the
+//!    keys `init --bare` and one `remote add origin` write. The caller's repository
+//!    ([`check_caller_repo`]) holds the user's own settings, so there only the keys that can run a
+//!    program or redirect a transport refuse ([`denied`]). Either way a repository that holds a
+//!    graft file, a `shallow` file, alternates, an `info/attributes`, a `config.worktree` or a
+//!    `commondir` refuses ([`FORBIDDEN`]); a linked worktree's own `commondir` is git's layout,
+//!    and its common directory is checked in its place.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Result, anyhow, bail};
+
+use crate::pinned_tools;
+
+/// Where a hardened git call may reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// https alone (a test build also lets a local path through: its remotes are on disk)
+    Https,
+    /// https, and a repository on this machine by its path (the scratch repository's fetch by id)
+    Local,
+    /// https, and ssh through the pinned ssh: a fetch from the caller's own named remote
+    Remote,
+}
+
+/// The `-c` options of a hardened git call, in front of its subcommand.
+pub fn args(reach: Reach) -> Result<Vec<String>> {
+    let mut kv: Vec<String> = [
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "core.askPass=",
+        "gpg.ssh.defaultKeyCommand=",
+        "core.attributesFile=/dev/null",
+        "core.alternateRefsCommand=",
+        "gc.auto=0",
+        "maintenance.auto=false",
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    kv.push(format!(
+        "core.sshCommand={}",
+        pinned_tools::git_ssh_command("")?
+    ));
+    if reach == Reach::Local || cfg!(any(test, feature = "test-tools")) {
+        kv.push("protocol.file.allow=always".to_string());
+    }
+    if reach == Reach::Remote {
+        kv.push("protocol.ssh.allow=always".to_string());
+    }
+    Ok(kv
+        .into_iter()
+        .flat_map(|v| ["-c".to_string(), v])
+        .collect())
+}
+
+/// Files of a git directory that change what git reads or runs: grafts, a shallow boundary,
+/// alternates, an attributes file, a per-worktree configuration, and a pointer to another
+/// directory's objects and refs.
+pub const FORBIDDEN: [&str; 6] = [
+    "info/grafts",
+    "shallow",
+    "objects/info/alternates",
+    "info/attributes",
+    "config.worktree",
+    "commondir",
+];
+
+/// The keys cake's own state clone may hold: what `git init --bare` and `git remote add origin
+/// <url>` write.
+pub const STATE_CLONE_KEYS: [&str; 9] = [
+    "core.repositoryformatversion",
+    "core.filemode",
+    "core.bare",
+    "core.ignorecase",
+    "core.precomposeunicode",
+    "core.logallrefupdates",
+    "remote.origin.url",
+    "remote.origin.fetch",
+    "extensions.objectformat",
+];
+
+fn refusal(gitdir: &Path, what: &str) -> anyhow::Error {
+    anyhow!(
+        "{} carries {} that cake does not run git under; nothing was run",
+        gitdir.display(),
+        crate::seal::redact(what)
+    )
+}
+
+/// Refuse when `gitdir` holds any of [`FORBIDDEN`] (`commondir` aside when `allow_commondir`).
+fn no_forbidden_files(gitdir: &Path, allow_commondir: bool) -> Result<()> {
+    for f in FORBIDDEN {
+        if allow_commondir && f == "commondir" {
+            continue;
+        }
+        if std::fs::symlink_metadata(gitdir.join(f)).is_ok() {
+            return Err(refusal(gitdir, &format!("the file `{f}`")));
+        }
+    }
+    Ok(())
+}
+
+/// The keys of `<gitdir>/config` as git lists them (section and key name lowercased, a
+/// subsection as written), read by the pinned git, sealed, with no includes followed: reading
+/// runs no program. No file, no keys.
+pub fn config_keys(gitdir: &Path, home: &Path) -> Result<Vec<String>> {
+    let file = gitdir.join("config");
+    match std::fs::symlink_metadata(&file) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => bail!("{}: {e}; nothing was run", file.display()),
+    }
+    let o = pinned_tools::sealed_git(home)?
+        .current_dir("/")
+        .args(["config", "--file"])
+        .arg(&file)
+        .args(["--no-includes", "--null", "--list"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| anyhow!("run git config --list: {e}"))?;
+    if !o.status.success() {
+        bail!(
+            "the configuration of {} cannot be read ({}); nothing was run",
+            gitdir.display(),
+            crate::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
+        );
+    }
+    Ok(keys_of(&o.stdout))
+}
+
+/// `config --null --list` output: entries end in NUL, and a key is followed by a newline and its
+/// value, or by nothing (a key with no value).
+fn keys_of(listed: &[u8]) -> Vec<String> {
+    listed
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let key = e.split(|b| *b == b'\n').next().unwrap_or(e);
+            String::from_utf8_lossy(key).into_owned()
+        })
+        .collect()
+}
+
+/// cake's own state clone, `gitdir` (bare: the clone's directory is its git directory): no
+/// [`FORBIDDEN`] file, and no key but [`STATE_CLONE_KEYS`]. Run before every git call in it.
+pub fn check_state_clone(gitdir: &Path, home: &Path) -> Result<()> {
+    no_forbidden_files(gitdir, false)?;
+    for k in config_keys(gitdir, home)? {
+        if !STATE_CLONE_KEYS.contains(&k.as_str()) {
+            return Err(refusal(gitdir, &format!("the setting `{k}`")));
+        }
+    }
+    Ok(())
+}
+
+/// Can this key of a repository's own configuration run a program or redirect a transport? Its
+/// section and name are compared without case (git lowercases them; a subsection keeps its case,
+/// and is lowercased here too, which only refuses more).
+pub fn denied(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    let (section, rest) = k.split_once('.').unwrap_or((k.as_str(), ""));
+    let has_sub = rest.contains('.');
+    let name = rest.rsplit('.').next().unwrap_or(rest);
+    match section {
+        "include" | "includeif" | "url" | "http" | "credential" | "protocol" | "filter"
+        | "uploadpack" => true,
+        // the programs a signature runs; `gpg.format` and the allowed-signers file run nothing
+        // (the signing call names its format and program itself)
+        "gpg" => matches!(name, "program" | "defaultkeycommand"),
+        "core" => {
+            !has_sub
+                && matches!(
+                    name,
+                    "hookspath"
+                        | "fsmonitor"
+                        | "sshcommand"
+                        | "gitproxy"
+                        | "askpass"
+                        | "alternaterefscommand"
+                        | "pager"
+                        | "editor"
+                )
+        }
+        "sequence" => !has_sub && name == "editor",
+        "merge" => has_sub && name == "driver",
+        "diff" => (has_sub && matches!(name, "textconv" | "command")) || (!has_sub && name == "external"),
+        "remote" => has_sub && matches!(name, "uploadpack" | "receivepack" | "proxy" | "vcs"),
+        _ => false,
+    }
+}
+
+/// The git directory and common directory of the repository at `repo`, absolute, read by
+/// `rev-parse` (which runs no program), sealed and hardened.
+fn git_dirs(repo: &Path, home: &Path) -> Result<(PathBuf, PathBuf)> {
+    let o = pinned_tools::sealed_git(home)?
+        .args(args(Reach::Https)?)
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| anyhow!("run git rev-parse: {e}"))?;
+    if !o.status.success() {
+        bail!(
+            "{} is not a repository git can read ({}); nothing was run",
+            repo.display(),
+            crate::seal::redact(String::from_utf8_lossy(&o.stderr).trim())
+        );
+    }
+    let out = String::from_utf8(o.stdout).map_err(|_| anyhow!("git printed a path that is not text"))?;
+    let mut lines = out.lines();
+    match (lines.next(), lines.next()) {
+        (Some(g), Some(c)) if !g.is_empty() && !c.is_empty() => {
+            Ok((PathBuf::from(g), PathBuf::from(c)))
+        }
+        _ => bail!("git names no git directory for {}; nothing was run", repo.display()),
+    }
+}
+
+/// The caller's repository at `repo`: no [`FORBIDDEN`] file in its git directory or its common
+/// directory, and no [`denied`] key in its configuration. Run before any git runs there.
+pub fn check_caller_repo(repo: &Path, home: &Path) -> Result<()> {
+    let (gitdir, common) = git_dirs(repo, home)?;
+    let linked = gitdir != common;
+    no_forbidden_files(&gitdir, linked)?;
+    if linked {
+        no_forbidden_files(&common, false)?;
+    }
+    for dir in if linked { vec![&gitdir, &common] } else { vec![&gitdir] } {
+        for k in config_keys(dir, home)? {
+            if denied(&k) {
+                return Err(refusal(dir, &format!("the setting `{k}`")));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn git(dir: &Path, a: &[&str]) {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(a)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "git {a:?}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn the_keys_that_run_a_program_or_redirect_a_transport_are_denied() {
+        for k in [
+            "include.path",
+            "includeIf.gitdir:/x/.path",
+            "url.https://evil/.insteadof",
+            "http.proxy",
+            "credential.helper",
+            "gpg.program",
+            "gpg.ssh.program",
+            "gpg.ssh.defaultkeycommand",
+            "gpg.ssh.defaultKeyCommand",
+            "protocol.allow",
+            "filter.lfs.smudge",
+            "uploadpack.packobjectshook",
+            "core.hookspath",
+            "core.fsmonitor",
+            "core.sshCommand",
+            "core.gitproxy",
+            "core.askpass",
+            "core.alternaterefscommand",
+            "core.pager",
+            "core.editor",
+            "sequence.editor",
+            "merge.x.driver",
+            "diff.x.textconv",
+            "diff.x.command",
+            "diff.external",
+            "remote.origin.uploadpack",
+            "remote.origin.receivepack",
+            "remote.origin.proxy",
+            "remote.origin.vcs",
+        ] {
+            assert!(denied(k), "{k}");
+        }
+        for k in [
+            "user.name",
+            "user.email",
+            "user.signingkey",
+            "branch.x.remote",
+            "branch.x.merge",
+            "remote.origin.url",
+            "remote.origin.fetch",
+            "core.bare",
+            "core.repositoryformatversion",
+            "gpg.format",
+            "gpg.ssh.allowedsignersfile",
+            "commit.gpgsign",
+            "merge.ff",
+            "diff.renames",
+        ] {
+            assert!(!denied(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn config_lists_keys_with_and_without_values() {
+        assert_eq!(
+            keys_of(b"core.bare\nfalse\0core.x\0remote.o.url\nhttps://h/x\nmore\0"),
+            ["core.bare", "core.x", "remote.o.url"]
+        );
+    }
+
+    #[test]
+    fn the_caller_repo_denylist_refuses_a_key_command_and_an_ssh_command_and_passes_the_users_own() {
+        let home = tempfile::tempdir().unwrap();
+        for (k, v, refused) in [
+            ("gpg.ssh.defaultKeyCommand", "touch /nonexistent/marker", true),
+            ("core.sshCommand", "touch /nonexistent/marker", true),
+            ("user.name", "t", false),
+            ("branch.x.remote", "origin", false),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            git(d.path(), &["init", "-q"]);
+            git(d.path(), &["config", k, v]);
+            let r = check_caller_repo(d.path(), home.path());
+            assert_eq!(r.is_err(), refused, "{k}: {r:?}");
+            if let Err(e) = r {
+                let e = format!("{e:#}");
+                assert!(e.contains("nothing was run"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_caller_repo_with_a_graft_file_refuses() {
+        let home = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q"]);
+        std::fs::create_dir_all(d.path().join(".git/info")).unwrap();
+        std::fs::write(d.path().join(".git/info/grafts"), "").unwrap();
+        let e = format!("{:#}", check_caller_repo(d.path(), home.path()).unwrap_err());
+        assert!(e.contains("info/grafts"), "{e}");
+    }
+
+    #[test]
+    fn a_state_clone_holds_only_what_init_and_one_remote_write() {
+        let home = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q", "--bare"]);
+        git(d.path(), &["remote", "add", "origin", "https://github.com/o/r.git"]);
+        check_state_clone(d.path(), home.path()).unwrap();
+        git(d.path(), &["config", "user.name", "t"]);
+        let e = format!("{:#}", check_state_clone(d.path(), home.path()).unwrap_err());
+        assert!(e.contains("`user.name`"), "{e}");
+    }
+
+    #[test]
+    fn a_refusal_names_a_url_key_without_its_userinfo() {
+        let home = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        git(d.path(), &["init", "-q", "--bare"]);
+        git(
+            d.path(),
+            &["config", "url.https://user:secret@host/x.insteadOf", "https://github.com/"],
+        );
+        let e = format!("{:#}", check_state_clone(d.path(), home.path()).unwrap_err());
+        assert!(e.contains("url.https://host/x") && !e.contains("user:secret"), "{e}");
+    }
+
+    #[test]
+    fn every_hardened_call_carries_the_overrides() {
+        let a = args(Reach::Https).unwrap();
+        for kv in [
+            "core.hooksPath=/dev/null",
+            "core.fsmonitor=false",
+            "gpg.ssh.defaultKeyCommand=",
+            "protocol.allow=never",
+            "protocol.https.allow=always",
+        ] {
+            assert!(a.iter().any(|x| x == kv), "{kv}: {a:?}");
+        }
+        assert!(!a.iter().any(|x| x == "protocol.ssh.allow=always"));
+        assert!(args(Reach::Remote).unwrap().iter().any(|x| x == "protocol.ssh.allow=always"));
+        assert!(args(Reach::Local).unwrap().iter().any(|x| x == "protocol.file.allow=always"));
+    }
+}

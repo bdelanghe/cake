@@ -26,10 +26,12 @@ use cake_core::signed_by::{self, Verifier};
 /// The pinned git in `repo`, sealed (`cake_core::pinned_tools::sealed_git`): the caller's
 /// environment cleared, then only the account's `HOME` (from the password database),
 /// `PATH=/usr/bin:/bin`, the C locale, no system or global configuration, no prompt, no
-/// replacement objects. The repository's own configuration is the only one git reads.
+/// replacement objects. The repository's own configuration is the only one git reads, and
+/// `git_guard::args` is carried over it (no hooks, fsmonitor or signing key command; https alone).
 fn sealed(repo: &Path) -> Result<Command> {
     let mut c = cake_core::pinned_tools::sealed_git(&crate::cli::account_home()?)?;
-    c.current_dir(repo);
+    c.args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
+        .current_dir(repo);
     Ok(c)
 }
 
@@ -218,6 +220,10 @@ fn parts(repo: &Path, id: &str) -> Result<Parts> {
 /// commit that `check` already verifies, on unchanged parents, is kept. The signed tip; nothing
 /// is pushed and no ref moves.
 pub fn sign(check: &Verifier, repo: &Path, tip: &str, base: &str) -> Result<String> {
+    // a signing runs programs the repository's configuration could name: refused before any git
+    // runs (`gpg.program`, `gpg.ssh.defaultKeyCommand`, a hooks path, an include, ...); the
+    // format, program and key command are also given as `-c` (`git_signing_args`, `sealed`)
+    cake_core::git_guard::check_caller_repo(repo, &crate::cli::account_home()?)?;
     let mut made: HashMap<String, String> = HashMap::new();
     let list = added(repo, tip, base)?;
     let Some(top) = list.last().cloned() else {

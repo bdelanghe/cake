@@ -780,8 +780,13 @@ fn restack_after(
     }
     // the pinned git, sealed, with the pinned gh and ssh for transport (pinned_tools)
     let home = account_home()?;
+    // the repository's own configuration is checked before any git runs in it, and every call
+    // carries git_guard::args (https, and ssh through the pinned ssh: the remote is the caller's)
+    cake_core::git_guard::check_caller_repo(repo, &home)?;
+    let harden = || cake_core::git_guard::args(cake_core::git_guard::Reach::Remote);
     let git = |a: &[&str]| -> Result<()> {
         let st = cake_core::pinned_tools::transport_git(&home)?
+            .args(harden()?)
             .arg("-C")
             .arg(repo)
             .args(a)
@@ -798,6 +803,7 @@ fn restack_after(
     let policy = push_policy::Policy::compiled()?;
     let url = {
         let o = cake_core::pinned_tools::sealed_git(&home)?
+            .args(harden()?)
             .arg("-C")
             .arg(repo)
             .args(["remote", "get-url", remote.as_str()])

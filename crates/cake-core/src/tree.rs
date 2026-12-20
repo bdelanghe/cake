@@ -53,7 +53,10 @@ fn command(g: Git) -> Result<Command> {
     let sealed = g == Git::Sealed || SEAL_EVERY_CALL.load(std::sync::atomic::Ordering::SeqCst);
     Ok(if sealed {
         let mut c = crate::pinned_tools::sealed_git(Path::new("/"))?;
-        c.stdin(std::process::Stdio::null());
+        // over the repository's own configuration: no hooks, fsmonitor, attributes file or
+        // signing key command, and only https or the pinned ssh (crate::git_guard)
+        c.args(crate::git_guard::args(crate::git_guard::Reach::Remote)?)
+            .stdin(std::process::Stdio::null());
         c
     } else {
         // the pinned git, sealed too, but under the account's own home. It reads no system or

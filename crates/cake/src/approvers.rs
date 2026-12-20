@@ -731,8 +731,12 @@ pub fn classify_all(p: &Policy, changes: &[Change], clk: Clock) -> Vec<Hit> {
 pub fn changes(repo: &std::path::Path, base: &str, head: &str) -> Result<Vec<Change>> {
     // the pinned git, sealed: none of the caller's environment, no system or global configuration
     let home = crate::cli::account_home()?;
+    // and the repository's own configuration checked first, with git_guard::args over it (a diff
+    // or show would run a textconv, an external diff or an attributes filter it names)
+    cake_core::git_guard::check_caller_repo(repo, &home)?;
     let git = |a: &[&str]| -> Result<std::process::Output> {
         Ok(cake_core::pinned_tools::sealed_git(&home)?
+            .args(cake_core::git_guard::args(cake_core::git_guard::Reach::Https)?)
             .arg("-C")
             .arg(repo)
             .args(a)

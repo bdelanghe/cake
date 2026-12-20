@@ -557,15 +557,22 @@ fn a_branch_named_for_the_signed_commit_in_the_state_clone_does_not_change_what_
 }
 
 /// The state clone is not trusted for how to push: its `remote.origin.pushurl`, a
-/// `url.*.pushInsteadOf`, `core.hooksPath` and `gpg.ssh.defaultKeyCommand` are all aimed at a
-/// decoy or a marker, and none of them is used.
+/// `url.*.pushInsteadOf`, `core.hooksPath` and `gpg.ssh.defaultKeyCommand`, written into it while
+/// the commit is signed, are all aimed at a decoy or a marker. The clone's configuration is read
+/// before git runs there again (`cake_core::git_guard`), so the landing stops, nothing is pushed,
+/// and none of them is used.
 #[test]
 fn state_clone_push_config_hooks_and_signing_helper_are_never_used() {
-    let (w, _unsigned, path) = wrapped("config");
+    let (w, unsigned, path) = wrapped("config");
     let o = land_wrapped(&w, &path);
-    let heads = w.heads();
-    assert_eq!(heads.len(), 1, "{}", all(&o));
-    assert_eq!(w.at("fix/one"), heads[0].2, "{}", all(&o));
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        all(&o).contains("that cake does not run git under; nothing was run"),
+        "{}",
+        all(&o)
+    );
+    assert!(w.heads().is_empty(), "{}", all(&o));
+    assert_eq!(w.at("fix/one"), unsigned, "{}", all(&o));
     // the decoy never received anything
     let decoy = w.dir.join("decoy.git");
     assert_eq!(w.git(&decoy, &["for-each-ref"]), "");

@@ -10,8 +10,10 @@
 //! 1. [`Scratch::new`] makes the repository in a `0700` directory cake owns (never under `--state`
 //!    or anything the caller picks), with `git init --bare` of the pinned git. Its configuration is
 //!    the file `init` wrote and nothing else: no remote, no `pushurl`, no `pushInsteadOf`, no hooks
-//!    path and no signing helper. Every call also passes `-c core.hooksPath=/dev/null` and
-//!    `-c gpg.ssh.defaultKeyCommand=`, whatever the file says.
+//!    path and no signing helper. Every call also carries [`git_guard::args`] (no hooks, no
+//!    fsmonitor, no signing key command, the pinned ssh, only the transports it needs), whatever
+//!    the file says, and a repository objects come from or go back to is checked first
+//!    ([`git_guard::check_caller_repo`]).
 //! 2. Objects come in by full object id ([`Scratch::bring`]), never by name, from the state clone.
 //! 3. The commit is either made here ([`Scratch::sign`], `commit-tree -S`, the message file in the
 //!    scratch directory) or adopted ([`Scratch::adopt`]: fetched by id and rehashed with
@@ -32,6 +34,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::git_guard::{self, Reach};
 use crate::{pinned_tools, signed_by};
 
 /// The one ref of a scratch repository, and the source of the push.
@@ -40,13 +43,12 @@ pub const OUT_REF: &str = "refs/cake/out";
 /// An id that no object has: `update-ref <ref> <new> <ZERO>` makes the ref only if it is absent.
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
-/// Two options every git call here carries, over whatever the repository's file says.
-const HARDEN: [&str; 4] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "gpg.ssh.defaultKeyCommand=",
-];
+/// The options every git call here carries, over whatever the repository's file says
+/// ([`git_guard::args`]): `reach` names the transports the call may use.
+fn harden(c: &mut Command, reach: Reach) -> Result<()> {
+    c.args(git_guard::args(reach)?);
+    Ok(())
+}
 
 /// A full object id: forty lowercase hex digits.
 pub fn is_full_id(s: &str) -> bool {
@@ -141,7 +143,8 @@ impl Scratch {
             home: home.to_path_buf(),
         };
         let mut c = pinned_tools::sealed_git(home)?;
-        c.args(HARDEN).args(["init", "-q", "--bare"]).arg(&s.repo);
+        harden(&mut c, Reach::Https)?;
+        c.args(["init", "-q", "--bare"]).arg(&s.repo);
         run(c, "init the scratch repository")?;
         Ok(s)
     }
@@ -158,13 +161,15 @@ impl Scratch {
 
     fn git(&self) -> Result<Command> {
         let mut c = pinned_tools::sealed_git(&self.home)?;
-        c.args(HARDEN).arg("-C").arg(&self.repo);
+        harden(&mut c, Reach::Local)?;
+        c.arg("-C").arg(&self.repo);
         Ok(c)
     }
 
     fn transport(&self) -> Result<Command> {
         let mut c = pinned_tools::transport_git(&self.home)?;
-        c.args(HARDEN).arg("-C").arg(&self.repo);
+        harden(&mut c, Reach::Https)?;
+        c.arg("-C").arg(&self.repo);
         Ok(c)
     }
 
@@ -175,6 +180,8 @@ impl Scratch {
         for id in ids {
             full_id("object", id)?;
         }
+        // the fetch starts git's upload-pack in `from`, which reads `from`'s own configuration
+        git_guard::check_caller_repo(from, &self.home)?;
         let mut c = self.git()?;
         // `-c` reaches the upload-pack the fetch starts (GIT_CONFIG_PARAMETERS)
         c.args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
@@ -303,9 +310,10 @@ impl SealedRepo {
     /// `verifier` is given (a commit made with the user's own key), verified there again. No ref
     /// is written; the caller names it.
     pub fn bring_back(&self, to: &Path, verifier: Option<&signed_by::Verifier>) -> Result<()> {
+        git_guard::check_caller_repo(to, &self.scratch.home)?;
         let mut c = pinned_tools::sealed_git(&self.scratch.home)?;
-        c.args(HARDEN)
-            .arg("-C")
+        harden(&mut c, Reach::Local)?;
+        c.arg("-C")
             .arg(to)
             .args(["-c", "protocol.version=2", "-c", "uploadpack.allowAnySHA1InWant=true"])
             .args(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--"])
@@ -322,7 +330,7 @@ impl SealedRepo {
     }
 
     /// A pinned, sealed git for the push (credential helper, ssh and agent), set to this
-    /// repository and carrying the two hardening options; the push arguments come from
+    /// repository and carrying [`git_guard::args`] (https alone); the push arguments come from
     /// [`crate::trunk::push_args`].
     pub fn transport(&self) -> Result<Command> {
         self.scratch.transport()

@@ -10,6 +10,7 @@ pub mod diff;
 pub mod fix;
 pub mod fridge;
 pub mod gate;
+pub mod git_guard;
 pub mod lock;
 pub mod mirror;
 pub mod names;
