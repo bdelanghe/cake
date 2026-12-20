@@ -246,8 +246,14 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
             // the commit goes into a fresh scratch repository by its full id, and is pushed from
             // there: nothing in the clone's configuration or refs can send, or stand in for,
             // another commit or another place (as `land_prs::restack_push_to`)
+            // the scratch repository's git runs in the scratch directory, so the clone is named
+            // by its whole path: `.` there would be the scratch repository itself
+            let from = o
+                .repo
+                .canonicalize()
+                .with_context(|| format!("{what}: find {}", o.repo.display()))?;
             let sealed =
-                cake_core::seal::Scratch::new(&crate::cli::account_home()?)?.adopt(o.repo, &local)?;
+                cake_core::seal::Scratch::new(&crate::cli::account_home()?)?.adopt(&from, &local)?;
             let args =
                 cake_core::trunk::plain_push_args(what, &sealed, &target, o.head, &trunks)?;
             Some(Plain {
