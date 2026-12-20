@@ -130,6 +130,51 @@
           inherit pkgs;
           module = self.homeManagerModules.cake-hub;
         };
+      } // nixpkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+        # The packaged release cake (no test-tools feature), run in the sandbox with every tool the seal pins replaced
+        # on PATH by one that records itself and fails, CAKE_GITHUB at a dead socket, and a gh config that sets
+        # http_unix_socket. Four `cake land` calls must each refuse, with the words below, and leave no marker: a
+        # marker means cake found a tool by name. The build user's passwd home is not writable or ours, so
+        # nss_wrapper gives cake's getpwuid (account_home) the fake HOME, where the gh config is.
+        packaged-seal =
+          let cake = self.packages.${pkgs.stdenv.hostPlatform.system}.cli; in
+          pkgs.runCommand "cake-packaged-seal" { nativeBuildInputs = [ pkgs.nss_wrapper ]; } ''
+            export HOME="$TMPDIR/home" MARKERS="$TMPDIR/markers" FAKEBIN="$TMPDIR/fakebin"
+            mkdir -p "$HOME/.config/gh" "$MARKERS" "$FAKEBIN"
+            printf 'http_unix_socket: /nonexistent\n' > "$HOME/.config/gh/config.yml"
+            # every tool the seal pins (CAKE_*_BIN: git gh ssh sh tar cp chmod kill ps), plus ssh-keygen, id and
+            # chitin; each trap names touch by its store path, since PATH holds only the traps
+            for t in git gh ssh sh tar cp chmod kill ps ssh-keygen id chitin chitin-se; do
+              printf '#!%s\n%s "%s/%s"\nexit 1\n' "${pkgs.runtimeShell}" "${pkgs.coreutils}/bin/touch" "$MARKERS" "$t" > "$FAKEBIN/$t"
+              chmod +x "$FAKEBIN/$t"
+            done
+            # the traps must mark: run each once as cake would find it (PATH only the traps), then clear the markers
+            for t in "$FAKEBIN"/*; do
+              env -i PATH="$FAKEBIN" "$t" || true
+              [ -e "$MARKERS/$(basename "$t")" ] || { echo "packaged-seal: trap $(basename "$t") left no marker" >&2; exit 1; }
+            done
+            rm -f "$MARKERS"/*
+            echo "seal:x:$(id -u):$(id -g)::$HOME:/bin/sh" > "$TMPDIR/passwd"
+            echo "seal:x:$(id -g):" > "$TMPDIR/group"
+            fail() { echo "packaged-seal: $*" >&2; exit 1; }
+            # run <expected-pattern> <cake land arguments...>
+            run() {
+              want=$1; shift
+              rc=0
+              said=$(env -i PATH="$FAKEBIN" HOME="$HOME" CAKE_GITHUB=unix:/nonexistent.sock \
+                LD_PRELOAD=${pkgs.nss_wrapper}/lib/libnss_wrapper.so NSS_WRAPPER_PASSWD="$TMPDIR/passwd" NSS_WRAPPER_GROUP="$TMPDIR/group" \
+                ${cake}/bin/cake land "$@" 2>&1) || rc=$?
+              echo "cake land $*: exit $rc: $said"
+              [ "$rc" -ne 0 ] || fail "cake land $* exited 0"
+              echo "$said" | grep -qE "$want" || fail "cake land $*: no message matching: $want"
+              [ -z "$(ls -A "$MARKERS")" ] || fail "cake land $* ran a tool off PATH: $(ls "$MARKERS")"
+            }
+            run 'gh config sets http_unix_socket|needs the pinned gh' --github-repo o/r --prs 1
+            run 'needs pinned key' --github-repo o/r --prs 1 --signer github
+            run 'needs the pinned gh' --github-repo o/r --prs 1 --github unix:/x
+            run 'needs a pinned chitin and state dir' --github-repo o/r --prs 1 --approval x
+            touch "$out"
+          '';
       });
     };
 }
