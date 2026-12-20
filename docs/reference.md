@@ -16,6 +16,27 @@ The README has the idea and a dry-run quick start. This is the rest. Merging, ap
 8. **Land.** `cake land --github-repo o/r --github gh --apply` merges the ready run from the bottom (landing.md).
 9. **Sync.** After the author rebases the wip onto the trunk, `cake sync --apply` drops what landed. When every slice has landed, the cake is eaten.
 
+## Cake-box checks
+
+`cake box [--box <box>] push [--repo clax|home] <ref> --lease <sha> [--apply]`
+plans a leased push of HEAD to the box's bare repository. The default is
+`clax` (`/home/bobby/clax.git`), which accepts `absorb-wip` and
+`scratch/<name>`. The `home` repository (`/home/bobby/home.git`) accepts
+`scratch/<name>`. Use a full 40-hex lease (all zeroes for a new ref).
+
+`cake box [--box <box>] run <name> [--apply] -- clax-check` checks the Clax
+`absorb-wip` snapshot. `cake box [--box <box>] run <name> [--apply] -- home-checks <sha>`
+checks one full commit SHA already pushed to home.git. Supply the PR's merge
+commit with main as its first parent. The worker clones local history and
+runs home's own Linux PR check script with `ONLY_TOUCHED=HEAD^1`, a fresh runner
+temp directory, and check roots under the worker's out directory.
+
+`cake box [--box <box>] status <name> [--apply]` reads the recorded exit code
+and log tail. Use a fresh job name for each run. The default box is
+`work-goal1-claxbot-pay`; `--box` can also name a member of pool `seats`
+(`seats-xxxx`). All commands print their transport argv by default and
+execute through `planar-jump` with `--apply`.
+
 ## The plan file
 
 One file holds the cut. Its default path (`--plan`) is the first that is there of `cake/live/pr.toml` (a wip's live plan, whose lock `--lock` then defaults to `cake/live/cake.lock` beside it), `cake/slice/cut.toml` and `cake/slice/pr.toml`, in the order `cake where` looks, else `cake/slice/cut.toml`; a cut file that cannot be read is named in the error; `cake watch` reads `<dir>/plan.toml`. (An older name for it was "cut file"; the code type is `Cut`.) A small one:

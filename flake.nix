@@ -40,6 +40,10 @@
             CAKE_CHMOD_BIN = "${pkgs.coreutils}/bin/chmod";
             CAKE_KILL_BIN = "${pkgs.coreutils}/bin/kill";
             CAKE_PS_BIN = "${pkgs.procps}/bin/ps";
+          } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # The sandbox the box worker runs home's check script in (cake#425): Linux only. Elsewhere cake has no
+            # bwrap compiled in, and home-checks refuses before anything runs.
+            CAKE_BWRAP_BIN = "${pkgs.bubblewrap}/bin/bwrap";
           };
         in {
           inherit deps;
