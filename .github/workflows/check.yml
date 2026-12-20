@@ -218,6 +218,15 @@ jobs:
           git_out=$(pin git); gh_out=$(pin gh); ssh_out=$(pin openssh)
           sh_out=$(pin bash); tar_out=$(pin gnutar); co_out=$(pin coreutils); ps_out=$(pin procps)
           { echo "CAKE_GIT_BIN=$git_out/bin/git"; echo "CAKE_GH_BIN=$gh_out/bin/gh"; echo "CAKE_SSH_BIN=$ssh_out/bin/ssh"; echo "CAKE_SH_BIN=$sh_out/bin/sh"; echo "CAKE_TAR_BIN=$tar_out/bin/tar"; echo "CAKE_CP_BIN=$co_out/bin/cp"; echo "CAKE_CHMOD_BIN=$co_out/bin/chmod"; echo "CAKE_KILL_BIN=$co_out/bin/kill"; echo "CAKE_PS_BIN=$ps_out/bin/ps"; } >> "$GITHUB_ENV"
+      # cake#425: the box worker's home-checks tests run the script under bwrap, as flake.nix pins it (flake.lock's
+      # nixpkgs#bubblewrap), found on PATH by the test build. Ubuntu's AppArmor refuses unprivileged user namespaces to
+      # any program without its own profile, so the runner allows them for this job; a test with no bwrap fails, it
+      # does not skip.
+      - name: bwrap (nixpkgs, pinned by flake.lock) and user namespaces
+        run: |
+          nix build --inputs-from . nixpkgs#bubblewrap --out-link "$RUNNER_TEMP/bwrap"
+          echo "$RUNNER_TEMP/bwrap/bin" >> "$GITHUB_PATH"
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: cargo nextest (the workspace tests, in parallel)
         run: cargo nextest run --workspace --all-features --locked --no-fail-fast
       - name: cargo test --doc (the doc-tests nextest does not run)
