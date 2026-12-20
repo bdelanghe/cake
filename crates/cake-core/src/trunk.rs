@@ -323,6 +323,8 @@ pub fn named_plain_push_args<S: AsRef<str>>(
         "--".to_string(),
         remote.to_string(),
         format!("{source}:refs/heads/{b}"),
+    ])
+}
 
 /// The arguments git runs with to push `p` to the remote it names (`-c core.fsmonitor=false push
 /// …`): with a lease, to exactly one branch, for the pushes that are not a land's (a slice, a
