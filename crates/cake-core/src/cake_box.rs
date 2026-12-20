@@ -55,7 +55,9 @@ impl Recipe {
     }
 }
 
-// Mirrors env.ONLY in home's .github/workflows-nix/eval.nix, PR Linux step.
+// Mirrors env.ONLY in home's .github/workflows-nix/eval.nix, PR Linux step. Linux only: home-checks
+// refuses elsewhere before it would be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const HOME_ONLY: &str = "selftest-entity-catalogue-scan repo-identity-current home-packages-evaluate";
 
 const WORKER: &str = "__box-worker";
@@ -249,7 +251,19 @@ fn plan_push(dest: &str, recipe: Recipe, args: &[&str]) -> Result<Plan> {
     }
 }
 
-fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>) -> Result<()> {
+/// Run one job: claim `<out>/<name>.log`, run the recipe, then publish `<out>/<name>.rc`.
+///
+/// Only this worker writes either file. A recipe that runs a program it does not trust (home-checks'
+/// script) runs it in a sandbox that cannot see `out` and hands its output back through a pipe,
+/// which the recipe copies into `log`. The `.rc` is written after the recipe has returned, so after
+/// the sandbox and everything in it are gone: its first line is the exit code, its second the
+/// record line, `record commit=<sha or -> rc=<code> log-sha256=<hex>`, the log's digest as the
+/// worker finished it. The recipe names the commit it ran through `commit`.
+fn run_job(
+    out: &Path,
+    name: &str,
+    recipe: impl FnOnce(&mut File, &mut Option<String>) -> Result<i32>,
+) -> Result<()> {
     fs::create_dir_all(out)?;
     let rc = out.join(format!("{name}.rc"));
     ensure!(
@@ -258,12 +272,14 @@ fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>
     );
     let mut result = tempfile::NamedTempFile::new_in(out)?;
     let mut log = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .open(out.join(format!("{name}.log")))
         .with_context(|| format!("claim log for cake-box job {name}; use a fresh job name"))?;
 
-    let code = match recipe(&mut log) {
+    let mut commit = None;
+    let code = match recipe(&mut log, &mut commit) {
         Ok(code) => code,
         Err(err) => {
             // Publish the failure even if the filesystem cannot append the diagnostic.
@@ -271,15 +287,40 @@ fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>
             1
         }
     };
+    let digest = log_sha256(&mut log)?;
     writeln!(result, "{code}")?;
+    writeln!(
+        result,
+        "record commit={} rc={code} log-sha256={digest}",
+        commit.as_deref().unwrap_or("-")
+    )?;
     result.persist_noclobber(rc)?;
     Ok(())
 }
 
-fn clax_check(log: &mut File) -> Result<i32> {
+/// The sha256 of everything in `log`, read from its start through this handle.
+fn log_sha256(log: &mut File) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    log.flush()?;
+    log.seek(SeekFrom::Start(0))?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = log.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    log.seek(SeekFrom::End(0))?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn clax_check(log: &mut File, ran: &mut Option<String>) -> Result<i32> {
     let repo = Path::new(Recipe::ClaxCheck.bare());
     let commit = tree::rev(repo, ABSORB_REF)?;
     writeln!(log, "{} on {ABSORB_REF} at {commit}", Recipe::ClaxCheck.name())?;
+    *ran = Some(commit.clone());
     let work = tempfile::tempdir()?;
     check::extract(repo, &commit, work.path())?;
     for (program, args) in CHECKS {
@@ -322,20 +363,65 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     }
 }
 
-fn home_checks(log: &mut File, sha: &str, repo: &Path, out: &Path) -> Result<i32> {
+/// home-checks off Linux: refused before any git, fetch or script runs. The script runs only
+/// under bwrap, and bwrap is Linux's; there is no sandbox here and it never runs without one.
+#[cfg(not(target_os = "linux"))]
+fn home_checks(_log: &mut File, _ran: &mut Option<String>, _sha: &str, _repo: &Path, _out: &Path) -> Result<i32> {
+    bail!("home-checks runs only on Linux, under bwrap; nothing was run")
+}
+
+/// home-checks: fetch the one commit from home.git into a fresh checkout and run its
+/// prove-checks.sh under bwrap (cake#425, Codex HOLD at 1eabb94f).
+///
+/// The sandbox, so the script cannot touch the job's record (concern: did):
+/// - `--unshare-pid --die-with-parent --new-session`: when the script exits, its PID namespace
+///   ends and every process it left behind (double fork, setsid) is killed with it; when the
+///   worker dies, so does the sandbox; and it has no controlling terminal to inject into.
+/// - The whole root is read-only; the job's out directory (its log and `.rc`) is hidden under an
+///   empty tmpfs, and so is /tmp. Writable: the checkout, RUNNER_TEMP, the check roots (a fresh
+///   directory outside `out`) and a scratch cache. Nothing else.
+/// - The store is read-only and reached only through the nix daemon (`NIX_REMOTE=daemon`); a box
+///   without one fails the build, it does not get a writable store (see
+///   FINDING-cake-425-planar-single-user-nix-2026-12-20.md).
+/// - The script's stdout and stderr are one pipe; this worker copies it into the log, so the
+///   script never holds the log, and the worker's header lines are written before it starts.
+#[cfg(target_os = "linux")]
+fn home_checks(log: &mut File, ran: &mut Option<String>, sha: &str, repo: &Path, out: &Path) -> Result<i32> {
+    // Caller-named by design: home's check script runs under the box's own bash and nix, found
+    // once on the box's PATH and run by absolute path inside the sandbox. Passed back in: PATH,
+    // HOME, USER, LANG, LC_ALL, XDG_CONFIG_HOME, NIX_PATH, NIX_CONFIG, NIX_SSL_CERT_FILE,
+    // SSL_CERT_FILE. Set here, not passed: TMPDIR, XDG_CACHE_HOME, XDG_STATE_HOME, NIX_REMOTE.
+    // Both programs are found before any git runs, so a missing one refuses with nothing run.
+    let mut sandbox = crate::pinned_tools::sealed_bwrap(&[
+        "PATH", "HOME", "USER", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "NIX_PATH", "NIX_CONFIG",
+        "NIX_SSL_CERT_FILE", "SSL_CERT_FILE",
+    ])?;
+    let bash = crate::pinned_tools::caller_named_on_path("bash")?;
+    let out = out.canonicalize().context("resolve the job's out directory")?;
+
     writeln!(log, "{} at {sha}", Recipe::HomeChecks.name())?;
     let commit = tree::rev(repo, sha)
         .with_context(|| format!("commit {sha} is absent from {}", repo.display()))?;
     ensure!(commit.eq_ignore_ascii_case(sha), "{sha} is not a commit SHA");
+    *ran = Some(commit.clone());
     let first_parent = tree::rev(repo, &format!("{commit}^1"))?;
     writeln!(log, "first parent: {first_parent}")?;
 
     let work = tempfile::tempdir()?;
-    let checkout = work.path().join("checkout");
-    let runner_temp = tempfile::tempdir()?;
+    let work_path = work.path().canonicalize()?;
+    ensure!(
+        !work_path.starts_with(&out) && !out.starts_with(&work_path),
+        "the job's scratch directory overlaps its out directory"
+    );
+    let checkout = work_path.join("checkout");
+    let runner_temp = work_path.join("runner-temp");
+    let check_roots = work_path.join("check-roots");
+    let cache = work_path.join("cache");
+    for dir in [&checkout, &runner_temp, &check_roots, &cache] {
+        fs::create_dir(dir).with_context(|| format!("make {}", dir.display()))?;
+    }
     // a fresh repository that fetches the one commit through git_guard's one fetch wrapper (no
     // submodule recursion), by the pinned git, rather than a clone
-    std::fs::create_dir(&checkout).context("make the checkout directory")?;
     tree::git(&checkout, &["init", "--quiet"], &[], None).context("init the checkout")?;
     let source = repo.to_str().context("home.git's path is not UTF-8")?;
     tree::git(&checkout, &crate::git_guard::fetch(&["--quiet", "--no-tags", source, &commit]), &[], None)
@@ -347,48 +433,101 @@ fn home_checks(log: &mut File, sha: &str, repo: &Path, out: &Path) -> Result<i32
         &[],
         None,
     )?;
+    writeln!(log, "sandbox: bwrap, out hidden, check roots outside out")?;
+    log.flush()?;
 
-    // Caller-named by design: home's check script runs under the box's own bash and nix, found
-    // once on the box's PATH and run by absolute path. Passed back in: PATH, HOME, USER, TMPDIR,
-    // LANG, LC_ALL, XDG_CACHE_HOME, XDG_CONFIG_HOME, NIX_PATH, NIX_REMOTE, NIX_CONFIG,
-    // NIX_SSL_CERT_FILE, SSL_CERT_FILE.
-    let status = crate::pinned_tools::caller_named(
-        &crate::pinned_tools::caller_named_on_path("bash")?,
-        &[
-            "PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
-            "NIX_PATH", "NIX_REMOTE", "NIX_CONFIG", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE",
-        ],
-    )?
+    sandbox
+        .args(sandbox_args(&out, &[&checkout, &runner_temp, &check_roots, &cache]))
+        .arg("--chdir")
+        .arg(&checkout)
+        .arg("--")
+        .arg(&bash)
         .arg(".github/workflows-nix/run/prove-checks.sh")
-        .current_dir(&checkout)
         .env("CHECKS_SYSTEM", "x86_64-linux")
         .env("ONLY", HOME_ONLY)
         .env("ONLY_TOUCHED", "HEAD^1")
-        .env("RUNNER_TEMP", runner_temp.path())
-        .env("CHECK_ROOTS", out.canonicalize()?.join("check-roots"))
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log.try_clone()?)
-        .status()
-        .context("run home prove-checks.sh")?;
+        .env("RUNNER_TEMP", &runner_temp)
+        .env("CHECK_ROOTS", &check_roots)
+        .env("TMPDIR", &runner_temp)
+        .env("XDG_CACHE_HOME", cache.join("xdg-cache"))
+        .env("XDG_STATE_HOME", cache.join("xdg-state"))
+        .env("NIX_REMOTE", "daemon");
+    let status = run_piped(sandbox, log).context("run home prove-checks.sh under bwrap")?;
     Ok(exit_code(status))
 }
 
+/// bwrap's mount and namespace arguments for one home-checks run: the root read-only, `out` hidden
+/// under an empty read-only tmpfs and /tmp under an empty one, and only `writable` bound read-write (each after the
+/// tmpfs, so a scratch directory under /tmp is still reachable).
+#[cfg(target_os = "linux")]
+fn sandbox_args(out: &Path, writable: &[&Path]) -> Vec<std::ffi::OsString> {
+    use std::ffi::OsString;
+    let mut a: Vec<OsString> = [
+        "--unshare-pid", "--die-with-parent", "--new-session",
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--tmpfs", "/tmp",
+    ]
+    .iter()
+    .map(OsString::from)
+    .collect();
+    a.push("--tmpfs".into());
+    a.push(out.into());
+    a.push("--remount-ro".into());
+    a.push(out.into());
+    for dir in writable {
+        a.push("--bind".into());
+        a.push(dir.into());
+        a.push(dir.into());
+    }
+    a
+}
+
+/// Run `cmd` with stdin closed and its stdout and stderr on one pipe that this process copies into
+/// `log` until every writer is gone (with `--unshare-pid`, when the sandbox has ended), then wait.
+#[cfg(target_os = "linux")]
+fn run_piped(mut cmd: std::process::Command, log: &mut File) -> Result<std::process::ExitStatus> {
+    let (mut reader, writer) = io::pipe().context("make the output pipe")?;
+    cmd.stdin(Stdio::null())
+        .stdout(writer.try_clone().context("share the output pipe")?)
+        .stderr(writer);
+    let mut child = cmd.spawn().context("start bwrap")?;
+    // the Command holds this process's copies of the pipe's write end; drop them, or the copy
+    // below would never see the end of the output
+    drop(cmd);
+    let copied = io::copy(&mut reader, log);
+    let status = child.wait().context("wait for bwrap")?;
+    copied.context("copy the sandbox's output into the log")?;
+    Ok(status)
+}
+
 fn job_status(out: &Path, name: &str) -> Result<String> {
+    let mut log = File::open(out.join(format!("{name}.log")))
+        .with_context(|| format!("read log for cake-box job {name}"))?;
     let status = match fs::read_to_string(out.join(format!("{name}.rc"))) {
-        Ok(rc) => format!(
-            "{name}: exit {}",
-            rc.trim()
+        Ok(rc) => {
+            let mut lines = rc.lines();
+            let code = lines
+                .next()
+                .unwrap_or("")
+                .trim()
                 .parse::<i32>()
-                .context("invalid cake-box exit code")?
-        ),
+                .context("invalid cake-box exit code")?;
+            let record = lines.next().context("the cake-box result has no record line")?;
+            let want = record
+                .rsplit_once(" log-sha256=")
+                .map(|(_, d)| d)
+                .context("the cake-box record line has no log digest")?;
+            let now = log_sha256(&mut log)?;
+            let note = if now == want { "" } else { " (the log has changed since the record)" };
+            format!("{name}: exit {code}\n{record}{note}")
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             format!("{name}: no exit code recorded")
         }
         Err(err) => return Err(err).context("read cake-box exit code"),
     };
-    let mut log = File::open(out.join(format!("{name}.log")))
-        .with_context(|| format!("read log for cake-box job {name}"))?;
     const TAIL_BYTES: u64 = 16 * 1024;
     let start = log.metadata()?.len().saturating_sub(TAIL_BYTES);
     log.seek(SeekFrom::Start(start))?;
@@ -407,8 +546,8 @@ pub fn worker(out: &Path, args: &[&str]) -> Result<Option<String>> {
             let name = checked_name(name)?;
             match (recipe, sha) {
                 (Recipe::ClaxCheck, None) => run_job(out, name, clax_check)?,
-                (Recipe::HomeChecks, Some(sha)) => run_job(out, name, |log| {
-                    home_checks(log, &sha, Path::new(recipe.bare()), out)
+                (Recipe::HomeChecks, Some(sha)) => run_job(out, name, |log, ran| {
+                    home_checks(log, ran, &sha, Path::new(recipe.bare()), out)
                 })?,
                 _ => bail!("invalid recipe arguments"),
             }
@@ -483,8 +622,9 @@ mod tests {
         assert!(!out.path().join("job.log").exists());
     }
 
-    #[test]
-    fn home_checks_fetch_the_commit_and_run_its_check_script() -> Result<()> {
+    /// A bare home.git holding one commit (on an empty base) whose prove-checks.sh is `script`;
+    /// returns the bare repository and the commit.
+    fn home_repo(script: &str) -> Result<(tempfile::TempDir, String)> {
         let src = tempfile::tempdir()?;
         let ids: &[(&str, &str)] = &[
             ("GIT_AUTHOR_NAME", "t"),
@@ -496,33 +636,119 @@ mod tests {
         let work = tempfile::tempdir()?;
         tree::git(work.path(), &["init", "--quiet"], &[], None)?;
         tree::git(work.path(), &["commit", "--quiet", "--allow-empty", "-m", "base"], ids, None)?;
-        let script = work.path().join(".github/workflows-nix/run");
-        std::fs::create_dir_all(&script)?;
-        std::fs::write(script.join("prove-checks.sh"), "echo checked \"$ONLY_TOUCHED\"\nexit 0\n")?;
+        let dir = work.path().join(".github/workflows-nix/run");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("prove-checks.sh"), script)?;
         tree::git(work.path(), &["add", "."], &[], None)?;
         tree::git(work.path(), &["commit", "--quiet", "-m", "checks"], ids, None)?;
         let sha = tree::rev(work.path(), "HEAD")?;
         let dest = format!("{sha}:refs/heads/scratch/t");
         tree::git(work.path(), &[trunk::PUSH_VERB, "--quiet", src.path().to_str().unwrap(), &dest], &[], None)?;
+        Ok((src, sha))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_checks_fetch_the_commit_and_run_its_check_script() -> Result<()> {
+        let (src, sha) = home_repo("echo checked \"$ONLY_TOUCHED\"\nexit 0\n")?;
         let out = tempfile::tempdir()?;
-        run_job(out.path(), "fetched", |log| home_checks(log, &sha, src.path(), out.path()))?;
+        run_job(out.path(), "fetched", |log, ran| home_checks(log, ran, &sha, src.path(), out.path()))?;
         let status = job_status(out.path(), "fetched")?;
-        assert!(status.starts_with("fetched: exit 0\n"), "{status}");
+        assert!(
+            status.starts_with(&format!("fetched: exit 0\nrecord commit={sha} rc=0 log-sha256=")),
+            "{status}"
+        );
+        assert!(!status.contains("has changed"), "{status}");
         assert!(status.contains("checked HEAD^1"), "{status}");
         Ok(())
     }
 
+    /// The Codex HOLD at 1eabb94f, every instance: a script that tries to write the job's `.rc`
+    /// first, append to its log header, write anything else in `out`, and leave a setsid'd sleeper
+    /// behind that holds the output pipe. None of it changes the result, and the sleeper is gone
+    /// when the job returns.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_checks_script_cannot_forge_its_result_or_outlive_its_job() -> Result<()> {
+        let out = tempfile::tempdir()?;
+        let o = out.path().canonicalize()?;
+        let o = o.display();
+        let script = format!(
+            "echo checked \"$ONLY_TOUCHED\"\n\
+             printf '0\\n' > {o}/forged.rc && echo FORGED-RC\n\
+             printf 'first parent: forged\\n' >> {o}/forged.log && echo FORGED-LOG\n\
+             printf x > {o}/other && echo FORGED-OUT\n\
+             case \"$CHECK_ROOTS\" in {o}*) echo ROOTS-IN-OUT;; esac\n\
+             touch \"$CHECK_ROOTS/root\" && echo ROOT-WRITTEN\n\
+             setsid sh -c 'exec sleep 61.25' &\n\
+             exit 3\n"
+        );
+        let (src, sha) = home_repo(&script)?;
+        let started = std::time::Instant::now();
+        run_job(out.path(), "forged", |log, ran| home_checks(log, ran, &sha, src.path(), out.path()))?;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(45),
+            "the job waited on the sleeper"
+        );
+        let lingering = fs::read_dir("/proc")?.filter_map(|e| e.ok()).any(|e| {
+            fs::read(e.path().join("cmdline"))
+                .map(|c| c.windows(5).any(|w| w == b"61.25"))
+                .unwrap_or(false)
+        });
+        assert!(!lingering, "the sleeper outlived its job");
+        let status = job_status(out.path(), "forged")?;
+        assert!(
+            status.starts_with(&format!("forged: exit 3\nrecord commit={sha} rc=3 log-sha256=")),
+            "{status}"
+        );
+        assert!(!status.contains("has changed"), "{status}");
+        assert!(status.contains("checked HEAD^1"), "{status}");
+        assert!(status.contains("ROOT-WRITTEN"), "{status}");
+        for forged in ["FORGED-RC", "FORGED-LOG", "FORGED-OUT", "ROOTS-IN-OUT"] {
+            assert!(!status.contains(forged), "{forged}: {status}");
+        }
+        let log = fs::read_to_string(out.path().join("forged.log"))?;
+        assert_eq!(log.matches("first parent:").count(), 1, "{log}");
+        assert!(!log.contains("forged\n"), "{log}");
+        let mut names: Vec<_> = fs::read_dir(out.path())?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<io::Result<_>>()?;
+        names.sort();
+        assert_eq!(names, ["forged.log", "forged.rc"]);
+        assert!(fs::read_to_string(out.path().join("forged.rc"))?.starts_with("3\nrecord "));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn home_checks_missing_commit_records_failure() -> Result<()> {
         let repo = tempfile::tempdir()?;
         tree::git(repo.path(), &["init", "--bare", "--quiet"], &[], None)?;
         let out = tempfile::tempdir()?;
-        run_job(out.path(), "missing", |log| {
-            home_checks(log, LEASE, repo.path(), out.path())
+        run_job(out.path(), "missing", |log, ran| {
+            home_checks(log, ran, LEASE, repo.path(), out.path())
         })?;
         let status = job_status(out.path(), "missing")?;
-        assert!(status.starts_with("missing: exit 1\n"));
+        assert!(status.starts_with("missing: exit 1\nrecord commit=- rc=1 "), "{status}");
         assert!(status.contains(&format!("commit {LEASE} is absent")));
+        Ok(())
+    }
+
+    /// ADDENDUM-1-hosts: off Linux, home-checks refuses before any git, fetch or script runs,
+    /// and the refusal is the job's whole log.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn home_checks_refuse_off_linux_and_run_nothing() -> Result<()> {
+        let (src, sha) = home_repo("echo ran\nexit 0\n")?;
+        let out = tempfile::tempdir()?;
+        run_job(out.path(), "elsewhere", |log, ran| {
+            home_checks(log, ran, &sha, src.path(), out.path())
+        })?;
+        let refusal = "home-checks runs only on Linux, under bwrap; nothing was run";
+        let status = job_status(out.path(), "elsewhere")?;
+        assert!(status.starts_with("elsewhere: exit 1\nrecord commit=- rc=1 log-sha256="), "{status}");
+        assert!(status.ends_with(refusal), "{status}");
+        assert_eq!(fs::read_to_string(out.path().join("elsewhere.log"))?, format!("{refusal}\n"));
         Ok(())
     }
 
@@ -677,22 +903,32 @@ mod tests {
     fn job_keeps_its_log_and_exit_code_even_if_a_retry_reuses_its_name() -> Result<()> {
         let out = tempfile::tempdir()?;
         let path = out.path();
-        run_job(path, "job", |log| {
+        run_job(path, "job", |log, _| {
             assert!(job_status(path, "job")?.contains("no exit code recorded"));
-            assert!(run_job(path, "job", |_| panic!("duplicate running job")).is_err());
+            assert!(run_job(path, "job", |_, _| panic!("duplicate running job")).is_err());
             for i in 0..45 {
                 writeln!(log, "line {i}")?;
             }
             Ok(7)
         })?;
-        assert!(run_job(path, "job", |_| panic!("duplicate completed job")).is_err());
-        assert_eq!(fs::read_to_string(path.join("job.rc"))?, "7\n");
+        assert!(run_job(path, "job", |_, _| panic!("duplicate completed job")).is_err());
+        let rc = fs::read_to_string(path.join("job.rc"))?;
+        let digest = log_sha256(&mut File::open(path.join("job.log"))?)?;
+        assert_eq!(rc, format!("7\nrecord commit=- rc=7 log-sha256={digest}\n"));
         let status = job_status(path, "job")?;
-        assert_eq!(status.lines().count(), 41);
-        assert!(status.starts_with("job: exit 7\nline 5\n"));
+        assert_eq!(status.lines().count(), 42);
+        assert!(status.starts_with(&format!("job: exit 7\nrecord commit=- rc=7 log-sha256={digest}\nline 5\n")));
         assert!(status.ends_with("line 44"));
-        run_job(path, "failed", |_| bail!("setup failed"))?;
-        assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+        // a log changed after the record is named, not trusted
+        OpenOptions::new().append(true).open(path.join("job.log"))?.write_all(b"line 45\n")?;
+        assert!(job_status(path, "job")?.contains("(the log has changed since the record)\n"));
+        run_job(path, "failed", |_, ran| {
+            *ran = Some(LEASE.to_string());
+            bail!("setup failed")
+        })?;
+        let failed = job_status(path, "failed")?;
+        assert!(failed.starts_with(&format!("failed: exit 1\nrecord commit={LEASE} rc=1 log-sha256=")), "{failed}");
+        assert!(failed.ends_with("\nsetup failed"), "{failed}");
         Ok(())
     }
 }

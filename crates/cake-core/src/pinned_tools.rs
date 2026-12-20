@@ -51,6 +51,10 @@ pub const KILL: Option<&str> = option_env!("CAKE_KILL_BIN");
 /// ps's store path, as the nix build compiled it in.
 pub const PS: Option<&str> = option_env!("CAKE_PS_BIN");
 
+/// bwrap's store path, as the nix build compiled it in (Linux only: the box worker's home-checks
+/// sandbox, cake#425). A build for another system has none, and home-checks refuses there.
+pub const BWRAP: Option<&str> = option_env!("CAKE_BWRAP_BIN");
+
 /// Whether this is a test build (cake-core's own tests, or feature `test-tools`, which only the
 /// tests' dev-dependencies and cake's `test-signers` turn on): only then are stand-ins (a PATH
 /// lookup, `CAKE_GH`) honoured. The packaged binary is never one.
@@ -211,6 +215,26 @@ pub fn kill() -> Result<PathBuf> {
 /// ps's pinned path, or the refusal.
 pub fn ps() -> Result<PathBuf> {
     resolve("CAKE_PS_BIN", PS, "ps")
+}
+
+/// bwrap's pinned path, or the refusal.
+pub fn bwrap() -> Result<PathBuf> {
+    resolve("CAKE_BWRAP_BIN", BWRAP, "bwrap")
+}
+
+/// The pinned bwrap, its environment cleared, then only the variables of `pass` copied in from
+/// this process (bwrap hands its environment to the program it runs; the site names its list).
+/// It refuses unless the path names an existing file, so a missing bwrap stops the job before
+/// anything runs and the sandboxed program never runs without it.
+pub fn sealed_bwrap(pass: &[&str]) -> Result<Command> {
+    let path = bwrap()?;
+    if !(path.is_absolute() && path.is_file()) {
+        bail!("bwrap is not available ({}); nothing was run", path.display());
+    }
+    let mut c = Command::new(path);
+    c.env_clear();
+    pass_env(&mut c, pass);
+    Ok(c)
 }
 
 /// A `Command` for the pinned git.
