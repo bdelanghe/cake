@@ -500,7 +500,6 @@ mod tests {
     #[test]
     fn pr_push_reads_base_and_head_with_rest() {
         let test = Fixture::new(|fake, sha| {
-            source: None,
             fake.set_ref(REPO, "refs/heads/main", sha);
             fake.set_ref(REPO, "refs/heads/topic/child", sha);
         });
@@ -515,6 +514,7 @@ mod tests {
             base: "main",
             apply: true,
             push_policy: None,
+            source: None,
         })
         .unwrap();
         // origin already holds the commit: nothing is pushed, even with apply
