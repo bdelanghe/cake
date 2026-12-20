@@ -2476,10 +2476,11 @@ fn a_wip_branch_is_read_at_origins_head_and_the_signed_order_bakes_that_commit()
     assert!(git(&w.origin, &["show", &format!("{commit}:Cargo.lock")]).contains("name = \"clax-bot\""));
 }
 
-/// The bake child of `signed-orders` runs the caller's cargo, found on `PATH`, and nothing else
-/// of the caller's: with a `git`, `gh` and `ssh` first on `PATH`, none of them runs (the pinned
-/// ones do), and the cargo it finds sees only the variables cake names (cake_core::cargo's
-/// `CARGO_PASS`, after signed.rs's `SIGNED_PASS`), never a variable of the parent outside them.
+/// The bake child of `signed-orders` runs the caller's cargo, found on `PATH`, and the cargo it
+/// finds sees only the variables cake names (cake_core::cargo's `CARGO_PASS`, after signed.rs's
+/// `SIGNED_PASS`), never a variable of the parent outside them. (That git, gh and ssh are the
+/// pinned ones whatever `PATH` says holds in a build without `test-tools`, where a test cannot put
+/// a stand-in first: flake.nix's `packaged-seal` check runs the packaged cake with decoys first.)
 #[test]
 fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_reaches_it() {
     let w = world();
@@ -2489,13 +2490,6 @@ fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_r
     let root = w.state.parent().unwrap().to_path_buf();
     let bin = root.join("decoy-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let ran = root.join("decoy-ran");
-    for name in ["git", "gh", "ssh"] {
-        script(
-            &bin.join(name),
-            &format!("#!/bin/sh\necho {name} >> '{}'\nexit 1\n", ran.display()),
-        );
-    }
     // the real cargo, by absolute path, behind a wrapper that writes the environment it got
     let real = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|d| d.join("cargo"))
@@ -2523,7 +2517,7 @@ fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_r
         // a canary of the parent's that no list names, and two git variables that would steer git
         .env("CAKE_CANARY_NOT_PASSED", "leaked")
         .env("GIT_CONFIG_GLOBAL", root.join("decoy-gitconfig"))
-        .env("GIT_SSH_COMMAND", bin.join("ssh"))
+        .env("GIT_SSH_COMMAND", root.join("decoy-ssh"))
         .args(["signed-orders", "--targets", w.targets.to_str().unwrap(), "--slice", "pr/1"])
         .output()
         .unwrap();
@@ -2532,12 +2526,6 @@ fn a_bake_child_finds_the_callers_cargo_on_path_and_nothing_else_of_the_parent_r
         "{}\n{}",
         String::from_utf8_lossy(&o.stderr),
         String::from_utf8_lossy(&o.stdout)
-    );
-    // the decoy git, gh and ssh never ran
-    assert!(
-        !ran.exists(),
-        "a program on PATH ran in place of a pinned one: {}",
-        std::fs::read_to_string(&ran).unwrap_or_default()
     );
     // the bake did run the caller's cargo, found on PATH, and it saw only the named variables
     let env = std::fs::read_to_string(&seen).expect("the bake ran the cargo found on PATH");
