@@ -103,7 +103,9 @@ The bare repository must already be on the box. Cake does not make it.
 `local` names no remote and keeps a disk cache on the box, in `~/.cache/cake-box`.
 A workspace that needs more to build on a box defines a config named `box` in its own `.bazelrc`. The recipe names it when it is there.
 `log <job>` shows the exit code and a longer end of the log than `status`. The log holds the output of each failing test.
-Exit 0 is a pass. Any other exit code is Bazel's own: 3 means a test failed.
+Exit 0 is a pass. `status` and `log` say whose any other exit code is.
+`the command's own` is Bazel's, after it ran to its end: 3 means a test failed.
+`cake's own` is exit 1 when cake failed before Bazel could run (no `bazel` on the PATH, an unknown branch, a failed extract); the log's last line says why.
 
 ```sh
 cake box --box seats-small-vqw7 push scratch/run-1 --repo cake

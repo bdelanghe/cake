@@ -61,7 +61,7 @@ const BAZEL_BOX_CONFIG: &str = "box";
 /// What the box's environment passes to Bazel: where its own tools and its home are, and no more.
 const BAZEL_PASS: &[&str] = &["PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL"];
 
-pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box [--box <box>] push scratch/<name> --repo <repo> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] run <name> [--apply] -- bazel-test <repo> scratch/<name> remote|local\n  cake box [--box <box>] status <name> [--apply]\n  cake box [--box <box>] log <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats (seats-xxxx)";
+pub const USAGE: &str = "cake box [--box <box>] push <ref> --lease <sha> [--apply]\n  cake box [--box <box>] push scratch/<name> --repo <repo> [--apply]\n  cake box [--box <box>] run <name> [--apply] -- clax-check\n  cake box [--box <box>] run <name> [--apply] -- bazel-test <repo> scratch/<name> remote|local\n  cake box [--box <box>] status <name> [--apply]\n  cake box [--box <box>] log <name> [--apply]\n  <box>: work-goal1-claxbot-pay (the default) or a member of pool seats-small (seats-small-xxxx)";
 
 #[derive(Debug)]
 pub struct Plan {
@@ -324,15 +324,22 @@ fn run_job(out: &Path, name: &str, recipe: impl FnOnce(&mut File) -> Result<i32>
         .open(out.join(format!("{name}.log")))
         .with_context(|| format!("claim log for cake-box job {name}; use a fresh job name"))?;
 
-    let code = match recipe(&mut log) {
-        Ok(code) => code,
+    // The exit code is recorded with whose it is. `ran`: the code the recipe's commands gave,
+    // each having run to its end (0 when every one passed). `cake`: cake failed before or while
+    // starting a command (no such program, an unknown branch, a failed extract), so no command's
+    // own code exists; 1 is cake's, and the log's last line says why.
+    let (code, whose) = match recipe(&mut log) {
+        Ok(code) => (code, "ran"),
         Err(err) => {
             // Publish the failure even if the filesystem cannot append the diagnostic.
-            let _ = writeln!(log, "{err:#}");
-            1
+            let _ = writeln!(
+                log,
+                "cake-box: cake failed, so no command gave the job its exit code: {err:#}"
+            );
+            (1, "cake")
         }
     };
-    writeln!(result, "{code}")?;
+    writeln!(result, "{code} {whose}")?;
     result.persist_noclobber(rc)?;
     Ok(())
 }
@@ -344,17 +351,16 @@ const CLAX_PASS: &[&str] = &[
 ];
 
 /// Run each command in `dir`, in order, with its output in the job's log. The first that does not
-/// succeed ends the run, and its exit code is the job's.
+/// succeed ends the run, and its exit code is the job's. A command is logged only once it is
+/// found; a command that cannot be found or started is an error, never an exit code.
 fn run_all(log: &mut File, dir: &Path, pass: &[&str], checks: &[(&str, &[&str])]) -> Result<i32> {
     for (program, args) in checks {
-        writeln!(log, "$ {program} {}", args.join(" "))?;
         // Caller-named by design: `node`, `cargo` and `bazel` are the box's own toolchain, found
         // once on the box's PATH and run by absolute path. Passed back in: the names in `pass`
         // (CLAX_PASS or BAZEL_PASS), and nothing else of the environment.
-        let status = crate::pinned_tools::caller_named(
-            &crate::pinned_tools::caller_named_on_path(program)?,
-            pass,
-        )?
+        let found = crate::pinned_tools::caller_named_on_path(program)?;
+        writeln!(log, "$ {} {}", found.display(), args.join(" "))?;
+        let status = crate::pinned_tools::caller_named(&found, pass)?
         .args(*args)
         .current_dir(dir)
         .stdin(Stdio::null())
@@ -447,12 +453,21 @@ fn bazel_test(log: &mut File, repo: &str, reference: &str, mode: &str) -> Result
 /// lines of its last `bytes` bytes.
 fn job_tail(out: &Path, name: &str, bytes: u64, lines: usize) -> Result<String> {
     let status = match fs::read_to_string(out.join(format!("{name}.rc"))) {
-        Ok(rc) => format!(
-            "{name}: exit {}",
-            rc.trim()
+        Ok(rc) => {
+            let mut words = rc.split_whitespace();
+            let code = words
+                .next()
+                .unwrap_or_default()
                 .parse::<i32>()
-                .context("invalid cake-box exit code")?
-        ),
+                .context("invalid cake-box exit code")?;
+            let whose = match (words.next(), words.next()) {
+                (Some("ran"), None) => "the command's own",
+                (Some("cake"), None) => "cake's own; the log's last line says why",
+                (None, _) => "whose is not recorded",
+                _ => bail!("invalid cake-box exit code {:?}", rc.trim()),
+            };
+            format!("{name}: exit {code}, {whose}")
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             format!("{name}: no exit code recorded")
         }
@@ -670,13 +685,36 @@ mod tests {
             Ok(7)
         })?;
         assert!(run_job(path, "job", |_| panic!("duplicate completed job")).is_err());
-        assert_eq!(fs::read_to_string(path.join("job.rc"))?, "7\n");
+        assert_eq!(fs::read_to_string(path.join("job.rc"))?, "7 ran\n");
         let status = job_status(path, "job")?;
         assert_eq!(status.lines().count(), 41);
-        assert!(status.starts_with("job: exit 7\nline 5\n"));
+        assert!(status.starts_with("job: exit 7, the command's own\nline 5\n"));
         assert!(status.ends_with("line 44"));
         run_job(path, "failed", |_| bail!("setup failed"))?;
-        assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+        assert_eq!(
+            job_status(path, "failed")?,
+            "failed: exit 1, cake's own; the log's last line says why\n\
+             cake-box: cake failed, so no command gave the job its exit code: setup failed"
+        );
+        // A command that is not on the box's PATH is cake's failure, never an exit code of its
+        // own, and it is not logged as a command that ran.
+        let no_args: &[&str] = &[];
+        run_job(path, "missing", |log| {
+            run_all(log, path, &[], &[("cake-box-no-such-program", no_args)])
+        })?;
+        let missing = job_status(path, "missing")?;
+        assert!(missing.starts_with("missing: exit 1, cake's own; "), "{missing}");
+        assert!(!missing.contains("$ "), "{missing}");
+        assert_eq!(fs::read_to_string(path.join("missing.rc"))?, "1 cake\n");
+        // An exit code recorded before whose it is was written down is not said to be anyone's.
+        fs::write(path.join("old.rc"), "3\n")?;
+        fs::write(path.join("old.log"), "x\n")?;
+        assert_eq!(job_status(path, "old")?, "old: exit 3, whose is not recorded\nx");
+        for odd in ["3 bazel\n", "3 ran cake\n", "ran\n"] {
+            fs::write(path.join("odd.rc"), odd)?;
+            fs::write(path.join("odd.log"), "x\n")?;
+            assert!(job_status(path, "odd").is_err(), "{odd:?}");
+        }
         Ok(())
     }
 

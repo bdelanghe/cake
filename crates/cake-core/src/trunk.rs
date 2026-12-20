@@ -290,7 +290,8 @@ pub fn plain_push_args<S: AsRef<str>>(
 /// <source>:refs/heads/<b>`, for `cake box push --repo`. No force and no lease in any form, no
 /// `+` in the refspec, and one branch only: git itself refuses anything that is not a new branch
 /// or a fast-forward of the remote's. It refuses a trunk ([`refuse`]), a wip, and a remote, a
-/// branch or a source that is empty, could be read as an option, or carries a refspec of its own,
+/// branch or a source that is empty or could be read as an option, a branch or a source that
+/// carries a refspec of its own (`:`, `+` or white space), or a remote with white space in it,
 /// before it returns anything to run.
 pub fn named_plain_push_args<S: AsRef<str>>(
     what: &str,
@@ -1062,7 +1063,8 @@ mod tests {
                 "{branch:?} was not refused"
             );
         }
-        // a full ref name: the box push names a branch by its short name, as pr push does
+        // a full ref name: this builder refuses one, as pr push does; `cake box push` itself
+        // takes `refs/heads/scratch/<name>` and pushes `scratch/<name>` (`scratch_branch`)
         for branch in ["refs/heads/scratch/x", "refs/heads/refs/heads/scratch/x"] {
             assert!(
                 named_plain_push_args("box push", remote, branch, "HEAD", &["main"]).is_err(),
