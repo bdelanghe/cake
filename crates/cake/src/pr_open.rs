@@ -229,9 +229,12 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
     if !from.starts_with("refs/") || from.contains(char::is_whitespace) {
         bail!("{what}: `{from}` is not a full ref name; nothing was sent");
     }
-    let local = git(o.repo, &["rev-parse", "--verify", &format!("{from}^{{commit}}")]).map_err(
-        |_| anyhow::anyhow!("{what}: no local {from} for {}; nothing was sent", o.head),
-    )?;
+    let local = git(o.repo, &["rev-parse", "--verify", &format!("{from}^{{commit}}")]).map_err(|_| {
+        match o.source {
+            Some(_) => anyhow::anyhow!("{what}: no local {from} for {}; nothing was sent", o.head),
+            None => anyhow::anyhow!("{what}: no local branch {}; nothing was sent", o.head),
+        }
+    })?;
     let there = refs.branch(o.head)?;
     let plain = match there.as_deref() {
         Some(t) if t == local => None,
