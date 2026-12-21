@@ -515,6 +515,114 @@ fn a_dry_run_writes_a_run_record_that_ends_done() {
     assert_eq!(mode, 0o644);
 }
 
+/// The run records in the world's runs directory (not the locks or logs beside them).
+fn run_records(w: &World) -> Vec<Value> {
+    std::fs::read_dir(w.dir.join("runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap())
+        .collect()
+}
+
+/// `--why` reaches the record on disk, and `cake runs` says what the run is for.
+#[test]
+fn a_dry_run_with_why_keeps_it_in_its_record_and_cake_runs_shows_it() {
+    let w = world();
+    two_independent(&w);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--why", "nightly"]);
+    assert!(o.status.success(), "{}", all(&o));
+    let records = run_records(&w);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["why"], "nightly", "{}", records[0]);
+    assert_eq!(records[0]["mode"], "dry", "{}", records[0]);
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .arg("runs")
+        .env("RUNS_DIR", w.dir.join("runs"))
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("for: nightly"), "{}", all(&o));
+}
+
+/// A why that reads like a flag is only a why: `--why --apply` stays a dry run, `--why --json`
+/// prints lines; the record keeps the text as given.
+#[test]
+fn a_why_that_reads_like_a_flag_neither_applies_nor_switches_to_json() {
+    for why in ["--apply", "--json"] {
+        let w = world();
+        let heads = two_independent(&w);
+        let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--why", why]);
+        assert!(o.status.success(), "{why}: {}", all(&o));
+        let text = out(&o);
+        assert!(text.starts_with("would sign: 7 "), "{why}: {text}");
+        assert!(text.contains("dry run: nothing was signed, pushed or merged"), "{why}: {text}");
+        assert!(serde_json::from_str::<Value>(&text).is_err(), "{why}: {text}");
+        assert_eq!(w.signatures(), 0, "{why}");
+        assert_eq!(w.writes(), Vec::<String>::new(), "{why}");
+        assert_eq!((w.at("fix/one"), w.at("fix/two")), heads, "{why}");
+        let records = run_records(&w);
+        assert_eq!(records.len(), 1, "{why}: {records:?}");
+        assert_eq!(records[0]["mode"], "dry", "{why}: {}", records[0]);
+        assert_eq!(records[0]["why"], why, "{why}: {}", records[0]);
+    }
+}
+
+/// An empty `--why` is no why, not a refusal; a `--why` with nothing after it is refused.
+#[test]
+fn an_empty_why_is_no_why_and_a_missing_one_is_refused() {
+    let w = world();
+    two_independent(&w);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--why", ""]);
+    assert!(o.status.success(), "{}", all(&o));
+    let records = run_records(&w);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0]["why"].is_null(), "{}", records[0]);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--why"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--why is given without a value"),
+        "{}",
+        all(&o)
+    );
+}
+
+/// A detached run (its record claimed for it) that loses the race for the repo's lock after
+/// its parent's check still ends its record with the queue's repo and why.
+#[test]
+fn a_detached_run_that_loses_the_repo_lock_keeps_its_why() {
+    let w = world();
+    two_independent(&w);
+    let runs = w.dir.join("runs");
+    std::fs::create_dir_all(runs.join("logs")).unwrap();
+    // held by this test's own process, as the run that won the race holds it
+    let held = std::fs::File::create(runs.join("o+r.lock")).unwrap();
+    held.lock().unwrap();
+    // started as runs.rs starts a detached run: its id and log given in the environment
+    let id = "20261210T120000Z-cake-land";
+    let log = runs.join("logs").join(format!("{id}.out"));
+    std::fs::write(&log, "").unwrap();
+    let o = w
+        .cake()
+        .arg("--state")
+        .arg(w.state())
+        .args(["--github-repo", "o/r", "--prs", "7,8", "--why", "nightly", "--apply"])
+        .env("CAKE_RUN_ID", id)
+        .env("CAKE_RUN_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("another cake land run holds"), "{}", all(&o));
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(runs.join(format!("{id}.json"))).unwrap())
+            .unwrap();
+    assert_eq!(v["state"], "stopped", "{v}");
+    assert_eq!(v["why"], "nightly", "{v}");
+    assert_eq!(v["repo"], "o/r", "{v}");
+    assert_eq!(w.signatures(), 0);
+    drop(held);
+}
+
 #[test]
 fn a_run_record_that_cannot_be_written_does_not_stop_the_run() {
     let w = world();
