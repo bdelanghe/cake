@@ -1062,6 +1062,11 @@ mod tests {
             ("cake/src/land_prs.rs", "createCommitOnBranch"),
             ("cake/src/land_prs.rs", "/git/refs"),
             ("cake/src/land_prs.rs", "/merge\""),
+            // test-only: the hub gate's tests, a merge and a ref write it must refuse for a gated
+            // owner. gate.rs declares this file `#[cfg(test)] mod tests;`, so none of it is built
+            // into cake; gate.rs itself is not named, so a ref write there still trips this.
+            ("cake-gh/src/hub/gate/tests.rs", "/merge\""),
+            ("cake-gh/src/hub/gate/tests.rs", "/git/refs"),
             // a test's fake request
             ("cake/src/signed.rs", "/merge\""),
             // a test's stand-in receive-pack

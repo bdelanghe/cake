@@ -35,7 +35,7 @@ use std::process::Stdio;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::push_policy::Policy;
+use crate::push_policy::{Act, Policy};
 use crate::wip_push::{github_name, is_github_repo, one_url};
 
 pub struct Opts<'a> {
@@ -246,6 +246,15 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
             r.who()
         );
     }
+    // a rule with an allow list: both verbs push a branch plainly; `pr open` also opens a pull
+    // request (checked in `run`)
+    crate::push_policy::refuse(
+        what,
+        &policy,
+        &[gr.as_str(), named.as_deref().unwrap_or(gr.as_str())],
+        Some(url.as_str()),
+        Some(Act::PushBranch),
+    )?;
     match named {
         Some(ref n) if *n != gr.to_ascii_lowercase() => bail!(
             "{} pushes to {n} on GitHub, not to --github-repo {gr}; nothing was sent",
@@ -284,6 +293,7 @@ fn check<'a>(what: &'static str, o: PushOpts<'a>) -> Result<Checked<'a>> {
             rule.describe()
         );
     }
+    crate::push_policy::refuse(what, &policy, &[full.as_str()], None, Some(Act::PushBranch))?;
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse(what, o.head, &trunks)?;
     if branch_at(&o, &gr, &target, o.base)?.is_none() {
@@ -415,6 +425,15 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     let checked = check("pr open", o.push_opts())?;
     let gr = checked.gr.clone();
+    // the push half allowed the branch's push; a rule with an allow list must name pr-open too
+    let policy = Policy::load(o.push_policy)?;
+    crate::push_policy::refuse(
+        "pr open",
+        &policy,
+        &[gr.as_str()],
+        None,
+        Some(Act::PrOpen),
+    )?;
     let owner = gr.split('/').next().unwrap_or_default();
     // the whole `owner:branch` value is percent-encoded: a branch may hold `&`, `#`, `%` or `=`,
     // and none of them may end the filter or start another

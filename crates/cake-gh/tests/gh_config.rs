@@ -37,6 +37,7 @@ async fn a_config_written_for_the_hubs_socket_passes_the_check_on_a_running_hub(
         pace: PaceOptions::default(),
         passthrough: false,
         pools: Vec::new(),
+        gated: Vec::new(),
     })
     .await
     .unwrap();

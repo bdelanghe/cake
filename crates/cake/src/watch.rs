@@ -578,6 +578,9 @@ fn serve_pass(
     // 5. push each slice branch, with a lease on what was there when the pass began; never the
     // trunk, which is read from GitHub first (as the serve below reads it, through gh): unread,
     // nothing is pushed
+    // a rule with an allow list (policy/push.toml): the slice pushes are leased, none of its acts
+    let push_policy = crate::push_policy::Policy::compiled()?;
+    crate::push_policy::refuse("watch", &push_policy, &[w.repo.as_str()], None, None)?;
     let default = cake_gh::client::default_branch("gh", &w.repo)?;
     let trunks = cake_core::trunk::trunks(c, "origin", &trunk, &default)?;
     for b in baked["branches"].as_array().into_iter().flatten() {

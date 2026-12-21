@@ -8,8 +8,36 @@
 # needs no signature. `signature = "required"` refuses the unsigned push and names the rule; the
 # push is then Bobby's signed order (docs/signing.md). A required rule must name its `signers`.
 # A policy that cannot be read refuses every push (fail closed).
+#
+# `allow` lists the only acts cake does where the rule matches: "push-branch" (a plain push, no
+# force and no lease, of a branch that is not the trunk: cake pr push) and "pr-open" (open a ready
+# pull request: cake pr open). Every other verb that writes there is refused: stand --push and
+# watch (leased pushes), land, restack. The hub keeps the same owners' REST API writes to
+# POST /repos/<owner>/<repo>/pulls (no merge, no settings, no admin). Adding an act to an allow
+# list, or removing the list, widens it and is Bobby's to sign. A required rule takes no allow.
 
 [[rule]]
 match = "empathic"
 signature = "required"
 signers = ["bobby"]
+
+# bounded-systems: the hub's GitHub credential is bdelanghe's, an admin there. This rule is the
+# one widening Bobby signs for it, in place of a GitHub scope change: push a non-default branch
+# and open a pull request, nothing else.
+#
+# Who it applies to, as the hub and cake can tell (neither can tell one agent from another):
+#   - the acting account is bdelanghe, by the hub's token; GitHub records every write as his;
+#   - on behalf of any process of the hub's own uid on its host (the socket checks the peer uid),
+#     or any process that holds the hub's key file (TCP, loopback only; the file is 0600, so the
+#     same uid), and any cake verb run by that uid. Every agent seat on that host is one of them,
+#     and so is root there, which can read the 0600 key file.
+# Not covered (these still write to bounded-systems under bdelanghe's token):
+#   - POST /graphql: a GraphQL mutation (mergePullRequest, updateRepository, ...) names its
+#     target by node id, so the hub sends it as before;
+#   - /teams/<id>/repos/bounded-systems/...: a team found by number, not by its org's name;
+#   - /organizations/<id>/...: an org found by number;
+#   - /user/memberships/orgs/bounded-systems: the token's own membership in the org.
+[[rule]]
+match = "bounded-systems"
+signature = "none"
+allow = ["push-branch", "pr-open"]
