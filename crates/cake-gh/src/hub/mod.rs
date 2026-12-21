@@ -482,9 +482,9 @@ pub struct Hub {
     /// the owners with a GitHub App read pool
     pools: Vec<String>,
     stack: Stack,
-}
     /// the owner gate every request passes after it is let in ([`gate`])
     gate: Arc<Gate>,
+}
 
 /// Bind the socket at `p`, readable and writable by this user only, in a directory
 /// [`private_dir`] has already checked. A socket file left by a hub that is gone is replaced;
@@ -592,8 +592,8 @@ impl Hub {
             passthrough: o.passthrough,
             pools,
             stack,
-        })
             gate: Arc::new(Gate::new(o.gated)),
+        })
     }
 
     /// The file TCP callers read the key from, when there is a TCP listener.
@@ -705,8 +705,8 @@ struct Conn {
     key: Option<Arc<str>>,
     book: Arc<Book>,
     inner: Stack,
-}
     gate: Arc<Gate>,
+}
 
 impl Service<Request<Incoming>> for Conn {
     type Response = Response<Body>;

@@ -12,7 +12,9 @@
 //! Fail closed where the path cannot be read as one owner: with any gate set, a write whose path
 //! holds a `%` (an encoded name), an empty segment (`//`) or a `..`, or that names a repository
 //! by number (`/repositories/<id>/...`), is refused for every owner, since it cannot be shown not
-//! to reach a gated one.
+//! to reach a gated one. So is a write that names its target owner in the body, not the path:
+//! `POST /repos/<o>/<r>/transfer` (new_owner), `.../forks` (organization) and `.../generate`
+//! (owner), for any `<o>`.
 //!
 //! Not covered: `POST /graphql`. A GraphQL mutation names its target by node id, not by owner,
 //! so this gate cannot tell a gated owner's merge from any other; it sends GraphQL as before.
@@ -20,6 +22,9 @@
 //! policy.
 
 use http::{Method, StatusCode};
+
+/// The last segment of `/repos/<o>/<r>/<act>` writes whose body names the owner they write into.
+const BODY_OWNER: [&str; 3] = ["transfer", "forks", "generate"];
 
 /// The owners and owner/repo names whose writes are kept to opening a pull request.
 #[derive(Debug, Clone, Default)]
@@ -70,6 +75,20 @@ impl Gate {
                     self.limited.join(", ")
                 ),
             ));
+        }
+        // a call whose body names the owner it writes into (a transfer's new_owner, a fork's
+        // organization, a template's owner): the path cannot say it is not a gated owner, so
+        // while a gate is set it is refused for every owner
+        if let ["repos", _, _, act] = segs.as_slice() {
+            if BODY_OWNER.contains(act) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!(
+                        "cake hub: {method} {path} is refused: its body may name {} as the owner it writes into, and writes there are kept to opening a pull request; nothing was sent\n",
+                        self.limited.join(", ")
+                    ),
+                ));
+            }
         }
         let owner = match segs.as_slice() {
             ["repos", owner, repo, ..] if self.gated(owner, Some(*repo)) => *owner,
@@ -168,8 +187,14 @@ mod tests {
         ] {
             assert!(!ok(&g, Method::PUT, p), "{p}");
         }
+        // a write that names its owner in the body, from any owner's repository
+        for p in ["/repos/bdelanghe/site/transfer", "/repos/bdelanghe/site/forks", "/repos/bdelanghe/tmpl/generate"] {
+            assert!(!ok(&g, Method::POST, p), "{p}");
+        }
+        assert!(ok(&g, Method::GET, "/repos/bdelanghe/site/forks"));
         // with no gate, nothing changes
         let none = Gate::new(Vec::<String>::new());
+        assert!(ok(&none, Method::POST, "/repos/bdelanghe/site/transfer"));
         assert!(ok(&none, Method::PUT, "/repositories/123/pulls/7/merge"));
         assert!(ok(&none, Method::PUT, "/repos/bounded-systems/site/pulls/7/merge"));
     }
