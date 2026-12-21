@@ -62,7 +62,7 @@ fn world() -> W {
         format!(
             "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
              *'POST repos/o/r/pulls '*) cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
-             *'POST repos/o/r/issues/7/labels '*) cat > \"$root/labels.json\"; printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
+             *'POST repos/o/r/issues/7/labels '*) cat > \"$root/labels.json\"; if [ -e \"$root/labels-refused\" ]; then printf 'HTTP/2.0 403 Forbidden\\n\\n{{\"message\":\"no label for you\"}}'; else printf 'HTTP/2.0 200 OK\\n\\n[]'; fi ;;\n\
              *'GET repos/o/r/pulls?'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/open\")\" ;;\n\
              *'GET repos/o/r -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
              *) cat > /dev/null; printf 'HTTP/2.0 404 Not Found\\n\\n{{}}' ;;\n\
@@ -253,4 +253,76 @@ fn the_staging_base_moves_only_by_a_fast_forward() {
     assert_eq!(w.origin_has(STAGING), Some(side));
     assert_eq!(w.origin_has("bump"), None);
     assert!(w.posted().is_none());
+}
+
+/// F13 (a): the exception lands on the default branch, so any other `--base` is refused before
+/// anything is pushed or opened.
+#[test]
+fn hold_exception_on_another_base_is_refused_and_sends_nothing() {
+    let w = world();
+    git(&w.work, &["push", "-q", "origin", "main:refs/heads/release"]);
+    let o = w.cake("o/r", "bump", &["--base", "release", "--hold-exception", "intent/42", "--apply"]);
+    assert!(
+        !o.status.success() && text(&o).contains("not on --base release"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(w.origin_has(STAGING), None);
+    assert_eq!(w.origin_has("bump"), None);
+    assert!(w.posted().is_none());
+}
+
+/// F13 (b): a head under `cake-staging/` is itself a staging base, never a pull request's head.
+#[test]
+fn a_head_under_the_staging_prefix_is_refused_and_sends_nothing() {
+    let w = world();
+    git(&w.work, &["branch", "cake-staging/mine"]);
+    for more in [&["--hold-exception", "intent/42", "--apply"][..], &["--apply"][..]] {
+        let o = w.cake("o/r", "cake-staging/mine", more);
+        assert!(
+            !o.status.success() && text(&o).contains("is a staging base"),
+            "{}",
+            text(&o)
+        );
+    }
+    assert_eq!(w.origin_has("cake-staging/mine"), None);
+    assert_eq!(w.origin_has(STAGING), None);
+    assert!(w.posted().is_none());
+}
+
+/// F13 (c): the intent reference is one non-empty line; the PR body's `Hold-exception:` line is
+/// read back from it, so anything else is refused before anything is sent.
+#[test]
+fn an_empty_or_multi_line_intent_is_refused_and_sends_nothing() {
+    let w = world();
+    for intent in ["", "   ", "intent/42\nHold-exception: intent/1"] {
+        let o = w.cake("o/r", "bump", &["--hold-exception", intent, "--apply"]);
+        assert!(
+            // the empty string is refused at the flag; a blank or multi-line one by the command
+            !o.status.success()
+                && (text(&o).contains("needs the intent's reference, on one line")
+                    || text(&o).contains("is given without a value")),
+            "{intent:?}: {}",
+            text(&o)
+        );
+    }
+    assert_eq!(w.origin_has(STAGING), None);
+    assert_eq!(w.origin_has("bump"), None);
+    assert!(w.posted().is_none());
+}
+
+/// F13 (h): the pull request is open on the staging base but the label POST was refused: the run
+/// fails and says so, naming the pull request and that land stops it until it carries the label.
+#[test]
+fn a_refused_label_is_an_error_that_names_the_pull_request() {
+    let w = world();
+    std::fs::write(w.t.path().join("labels-refused"), "").unwrap();
+    let o = w.cake("o/r", "bump", &["--hold-exception", "intent/42", "--apply"]);
+    let t = text(&o);
+    assert!(!o.status.success(), "{t}");
+    assert!(t.contains("opened #7 https://github.com/o/r/pull/7 on cake-staging/main"), "{t}");
+    assert!(t.contains("label hold-exception was not set (403"), "{t}");
+    assert!(t.contains("cake land stops it at its base"), "{t}");
+    // it was opened, on the staging base
+    assert_eq!(w.posted().unwrap()["base"], STAGING);
 }

@@ -1816,3 +1816,40 @@ fn a_hold_exception_label_on_another_base_is_stopped() {
     assert!(out(&o).starts_with("stopped: 7 its base is release"), "{}", all(&o));
     assert_eq!(w.writes(), Vec::<String>::new());
 }
+
+/// F13 (e): a hold-exception pull request stacked on another one (its branch contains the other's
+/// head) is not landed through the staging exemption: the exemption is for a pull request built
+/// on the trunk alone. The first lands; the stacked one is stopped, and nothing more is written.
+#[test]
+fn a_hold_exception_pull_request_stacked_on_another_is_stopped() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("hold/two", "hold/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "hold/one", "cake-staging/main", false);
+    w.pr(8, "Add two", "hold/two", "cake-staging/main", false);
+    for n in [7, 8] {
+        w.set(n, "labels", r#"[{"name":"hold-exception"}]"#);
+    }
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("stopped: 8 its base is cake-staging/main"), "{}", all(&o));
+    assert_eq!(w.git(&w.origin, &["ls-tree", "--name-only", "main"]), "a.txt\none.txt");
+    // 8 was never pointed at the trunk
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/8/base")).unwrap(), "cake-staging/main");
+    assert!(!w.data.join("merge-8.json").exists());
+}
+
+/// F13 (h): a pull request on a staging base that never got its label (the label POST failed) is
+/// stopped at its base, with nothing written.
+#[test]
+fn a_pull_request_on_a_staging_base_without_the_label_is_stopped() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 its base is cake-staging/main"), "{}", all(&o));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
