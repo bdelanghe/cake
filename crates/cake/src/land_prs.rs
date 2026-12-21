@@ -184,6 +184,56 @@ pub fn commit_on_branch(
     })
 }
 
+/// An explicit, local landing gate for a repository whose GitHub branch rules name no checks.
+/// It lives in the existing Cake targets file, apart from the wips watched or served there.
+#[derive(Debug, Deserialize, Default)]
+struct LandingTargets {
+    #[serde(rename = "land", default)]
+    entries: Vec<LandingTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LandingTarget {
+    repo: String,
+    branch: String,
+    required_checks: Vec<String>,
+}
+
+fn configured_checks(
+    repo: &str,
+    branch: &str,
+    files: &[PathBuf],
+) -> Result<Option<(Vec<String>, PathBuf)>> {
+    let mut found = None;
+    for file in files {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("targets file {}", file.display()))?;
+        let targets: LandingTargets = toml::from_str(&text)
+            .with_context(|| format!("targets file {}", file.display()))?;
+        for target in targets.entries {
+            if !target.repo.eq_ignore_ascii_case(repo) || target.branch != branch {
+                continue;
+            }
+            let unique: BTreeSet<_> = target.required_checks.iter().collect();
+            if target.required_checks.is_empty()
+                || unique.len() != target.required_checks.len()
+                || target.required_checks.iter().any(|name| name.is_empty() || name.trim() != name)
+            {
+                bail!(
+                    "{}: land {repo} {branch} requires a nonempty, unique list of exact check names",
+                    file.display()
+                );
+            }
+            if found.is_some() {
+                bail!("more than one land declaration for {repo} {branch}; nothing was done");
+            }
+            found = Some((target.required_checks, file.clone()));
+        }
+    }
+    Ok(found)
+}
+
 // ---------------------------------------------------------------- the queue
 
 /// The queue file, as written: unknown keys are refused.
@@ -473,6 +523,13 @@ pub fn is_queued_head(records: &[Record], pr: u64, head: &str, queued: &str) -> 
 /// `in_progress` with conclusion `success` (2026-12-15), and a wait on it ran to its stop. A
 /// `completed_at` alone is not enough: a re-run can carry the old one while it goes again.
 pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
+    newest_runs_requiring_success(v, &[])
+}
+
+/// For local required checks, a skipped or neutral duplicate is no evidence that the check ran.
+/// Select the newest actual run of each configured check. If every run was skipped, the check
+/// remains missing; a pending or failed actual run is never hidden by a later skipped run.
+fn newest_runs_requiring_success(v: &Value, required: &[String]) -> Result<Vec<Run>> {
     let list = v["check_runs"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("not a check-runs list"))?;
@@ -483,8 +540,13 @@ pub fn newest_runs(v: &Value) -> Result<Vec<Run>> {
         else {
             bail!("a check run without an id, a name or a status");
         };
+        let conclusion = r["conclusion"].as_str().unwrap_or("");
+        if required.iter().any(|required| required == name)
+            && matches!(conclusion, "skipped" | "neutral")
+        {
+            continue;
+        }
         if by.get(name).is_none_or(|x| x.0 < id) {
-            let conclusion = r["conclusion"].as_str().unwrap_or("");
             let done = !conclusion.is_empty();
             let run = Run {
                 name: name.to_string(),
@@ -1515,8 +1577,10 @@ struct Land {
     trunk: String,
     /// what no push may reach (`cake_core::trunk::trunks`)
     trunks: Vec<String>,
-    /// the checks the trunk's rules require
+    /// the checks the trunk's rules require, or the explicitly configured fallback
     required: Vec<String>,
+    /// a local declaration is used only when GitHub's rules name no checks
+    required_source: Option<PathBuf>,
     /// the rules ask for a branch that is up to date with the trunk
     strict: bool,
     records: Vec<Record>,
@@ -1547,6 +1611,8 @@ impl Land {
                 "event": event,
                 "head": head,
                 "signed_head": signed,
+                "required_checks": self.required,
+                "required_checks_source": self.required_source,
                 "detail": detail,
             }),
         )
@@ -2210,7 +2276,11 @@ impl Land {
             &mut || {
                 let v = cake_gh::land::check_runs(&mut |p: &str| self.hub.get(p), &path)
                     .map_err(|e| format!("{e:#}"))?;
-                let mut runs = newest_runs(&v).map_err(|e| format!("{e:#}"))?;
+                let mut runs = if self.required_source.is_some() {
+                    newest_runs_requiring_success(&v, &self.required)
+                } else {
+                    newest_runs(&v)
+                }.map_err(|e| format!("{e:#}"))?;
                 for (id, name) in cancelled_with_annotations(&v) {
                     let t = *timed_out.entry(id).or_insert_with(|| {
                         self.hub
@@ -2794,6 +2864,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         "--state",
         "--heads-from",
         "--signer",
+        "--targets",
     ] {
         crate::valued(args, f)?;
     }
@@ -2891,7 +2962,8 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         .unwrap_or_else(|| format!("https://github.com/{}.git", queue.repo));
     let git = Git::open(&state, &url)?;
     let trunks = trunk::trunks(&git.0, "origin", &trunk_name, &trunk_name)?;
-    // the checks the trunk's rules require, read from GitHub, never a list kept here
+    // GitHub's rules are authoritative. A local declaration supplies checks only when
+    // the successfully read rules name none; absent a declaration, the landing still refuses.
     let rules = Value::Array(cake_gh::read::get_all(
         &mut |p: &str| hub.get(p),
         &format!(
@@ -2901,13 +2973,24 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         ),
         None,
     )?);
-    let required = cake_gh::read::required_checks(&rules);
-    if required.is_empty() {
-        bail!(
-            "the rules of {} {trunk_name} name no required check, so nothing says when a pull request has passed; nothing was done",
-            queue.repo
+    let remote_required = cake_gh::read::required_checks(&rules);
+    let (required, required_source) = if remote_required.is_empty() {
+        let Some((checks, file)) =
+            configured_checks(&queue.repo, &trunk_name, &crate::targets_of(args))?
+        else {
+            bail!(
+                "the rules of {} {trunk_name} name no required check, so nothing says when a pull request has passed; nothing was done",
+                queue.repo
+            );
+        };
+        eprintln!(
+            "{} {trunk_name}: GitHub names no required checks; using {} from {}",
+            queue.repo, checks.join(", "), file.display()
         );
-    }
+        (checks, Some(file))
+    } else {
+        (remote_required, None)
+    };
     let strict = cake_gh::flatten(&rules).into_iter().any(|r| {
         r["type"] == "required_status_checks"
             && r["parameters"]["strict_required_status_checks_policy"] == true
@@ -2930,6 +3013,7 @@ fn run_recorded(args: &[String], rec: &std::rc::Rc<Recorder>) -> Result<bool> {
         trunk: trunk_name.clone(),
         trunks,
         required,
+        required_source,
         strict,
         records,
         heads,
@@ -3009,6 +3093,58 @@ mod tests {
 
     fn need(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_local_landing_gate_is_explicit_and_scoped_to_the_repo_and_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("targets.toml");
+        let entry = r#"[[land]]
+repo = "empathic/facto"
+branch = "main"
+required_checks = ["fmt + clippy", "bazel test"]
+"#;
+        std::fs::write(&path, entry).unwrap();
+        let files = [path.clone()];
+        assert_eq!(
+            configured_checks("Empathic/Facto", "main", &files).unwrap(),
+            Some((need(&["fmt + clippy", "bazel test"]), path.clone()))
+        );
+        assert!(configured_checks("empathic/facto", "dev", &files).unwrap().is_none());
+        assert!(configured_checks("empathic/other", "main", &files).unwrap().is_none());
+        assert!(configured_checks("empathic/facto", "main", &[]).unwrap().is_none());
+        std::fs::write(&path, format!("{entry}\n{entry}")).unwrap();
+        assert!(configured_checks("empathic/facto", "main", &files).is_err());
+        std::fs::write(&path, entry.replace("[\"fmt + clippy\", \"bazel test\"]", "[]")).unwrap();
+        assert!(configured_checks("empathic/facto", "main", &files).is_err());
+    }
+
+    #[test]
+    fn configured_checks_require_a_real_run_on_the_exact_commit() {
+        let v = json!({"check_runs": [
+            {"id": 1, "name": "bazel test", "status": "in_progress"},
+            {"id": 3, "name": "bazel test", "status": "completed", "conclusion": "skipped"},
+            {"id": 4, "name": "fmt + clippy", "status": "completed", "conclusion": "skipped"},
+            {"id": 5, "name": "other", "status": "completed", "conclusion": "skipped"}
+        ]});
+        let required = need(&["fmt + clippy", "bazel test"]);
+        let runs = newest_runs_requiring_success(&v, &required).unwrap();
+        assert_eq!(
+            runs,
+            [run_of("bazel test", "in_progress", ""), run_of("other", "completed", "skipped")]
+        );
+        assert_eq!(Watch::default().read(&runs, &required), Reading::Wait);
+        let mut v = v;
+        v["check_runs"][0]["status"] = json!("completed");
+        v["check_runs"][0]["conclusion"] = json!("success");
+        v["check_runs"].as_array_mut().unwrap().push(json!({"id": 6, "name": "fmt + clippy", "status": "completed", "conclusion": "success"}));
+        let runs = newest_runs_requiring_success(&v, &required).unwrap();
+        let mut watch = Watch::default();
+        assert_eq!(watch.read(&runs, &required), Reading::Wait);
+        assert!(matches!(watch.read(&runs, &required), Reading::Passed(_)));
+        v["check_runs"][0]["conclusion"] = json!("failure");
+        let runs = newest_runs_requiring_success(&v, &required).unwrap();
+        assert!(matches!(Watch::default().read(&runs, &required), Reading::Failed(_)));
     }
 
     #[test]
