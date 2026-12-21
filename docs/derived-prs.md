@@ -22,7 +22,7 @@ The refusal covers every verb that resolves a plan: `ice`, `ice --check`, `list`
 
 These keys come next, in their own changes, once cake derives them:
 
-- `[meta] branch` with `{n}`, and a slice's `head`, which the branch derived from the intent's `quality:<slug>` tag replaces: `quality:<slug>` becomes `quality/<slug>`. A derived plan already sets it.
+- `[meta] branch` with `{n}`, and a slice's `head`, which the branch derived from the intent's `quality:<slug>` tag replaces: `quality:<slug>` becomes `quality/<slug>` (`pr/<slug>` on Empathic repositories). A derived plan already sets it.
 - A hand-written slice `id` and `base`, which the `quality:<slug>` tag and the deps graph replace. An intent with no `quality:` tag refuses a derived cut: a slice is derived only from a qual.
 
 ## Moving an existing plan

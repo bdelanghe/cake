@@ -93,8 +93,7 @@ rule for ordering slices in the plan.
   or into facto as part of one.
 - **No URLs.** A qual or a slice never holds an `https://idem.is` or
   `https://facto.ipso.is` URL.
-- **Branch name.** A slice's branch is its quality tag with each `:` turned into
-  `/`, and nothing else changed.
+- **Branch name.** A slice uses `quality/<slug>` from its quality tag. Empathic repositories use `pr/<slug>` under their existing push policy.
 - **Concepts, later.** Normalized concepts will let quals that share a concept
   collapse into one slice. For now, cake only records each qual's concept key: its
   tokens, normalized and sorted.

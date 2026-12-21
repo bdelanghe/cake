@@ -1096,8 +1096,8 @@ fn assign(
 /// - One slice per quality: the `intent` records that cite a registry name (as their subject, or
 ///   a `selector:<name>` tag on them or on a record tagged `intent:<id>` for them, or as the
 ///   subject of such a record), grouped by their `quality:<slug>` tag. The slug is the slice's id
-///   (no ordinal, no number) and its branch is the tag with `:` turned into `/`, `quality/<slug>`,
-///   with no prefix. An intent citing no name drives nothing; one that cites a name but has no
+///   (no ordinal, no number). Its branch is `quality/<slug>`, or `pr/<slug>` on Empathic
+///   repositories to match their existing slice-branch push policy. An intent citing no name drives nothing; one that cites a name but has no
 ///   `quality:` tag, or one whose slug is not a slice name, refuses the cut, naming it.
 /// - Its `take`: the hunks of base..wip that meet a place of one of its names
 ///   ([`crate::names::resolve_for`] at `wip`). A file whose every hunk it holds is taken by path. Its
@@ -1170,8 +1170,8 @@ pub fn from_intents_at(
     wip: &str,
     base_has: &dyn Fn(&BTreeSet<String>) -> Result<BTreeSet<String>>,
 ) -> Result<(String, IntentReport)> {
-    let nix_out = repo.is_some_and(crate::cut::is_empathic);
-    let served = |p: &str| !(nix_out && crate::cut::is_empathic_nix(p));
+    let empathic = repo.is_some_and(crate::cut::is_empathic);
+    let served = |p: &str| !(empathic && crate::cut::is_empathic_nix(p));
     let mut rep = IntentReport::default();
     let mut purposes: Vec<Purpose> = vec![];
     let mut untagged: Vec<String> = vec![];
@@ -1440,7 +1440,7 @@ pub fn from_intents_at(
         out += &format!(
             "[[slice]]\nid = {}\nhead = {}\nbase = {}\ntake = [{}]\n",
             q(&p.id),
-            q(&format!("quality/{}", p.id)),
+            q(&format!("{}/{}", if empathic { "pr" } else { "quality" }, p.id)),
             q(on.as_deref().unwrap_or(base)),
             list(&take)
         );
@@ -1742,6 +1742,10 @@ mod intent_tests {
         let cut = Cut::parse(&plan).unwrap();
         assert_eq!(cut.slices[0].id, "orders-listed");
         assert_eq!(cut.slices[0].head.as_deref(), Some("quality/orders-listed"));
+        let (plan, _) = from_intents(&[unit("a.rs", "h1", 1, 1)], &crate::qual::parse(&text), "main", Some("empathic/facto"), &[], &n, "w").unwrap();
+        let cut = Cut::parse(&plan).unwrap();
+        assert_eq!(cut.slices[0].id, "orders-listed");
+        assert_eq!(cut.slices[0].head.as_deref(), Some("pr/orders-listed"));
     }
 
     /// A slice is derived only from a qual: an intent that cites a name with no `quality:` tag, or

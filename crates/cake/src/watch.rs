@@ -134,20 +134,16 @@ fn run_env(dir: &Path, prog: &str, args: &[&str], env: &[(&str, &Path)]) -> Resu
     Ok(String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-/// The slice branches (stack/*, pr/*, cake/*) on `origin` and their heads, read once before a
-/// pass bakes: the lease each push holds. Read at push time, a lease covers nothing.
+/// The slice branches (`signed::SLICE_BRANCH_PREFIXES`) on `origin` and their heads, read once
+/// before a pass bakes: the lease each push holds. Read at push time, a lease covers nothing.
 pub(crate) fn slice_heads(dir: &Path) -> Result<BTreeMap<String, String>> {
-    let out = run(
-        dir,
-        "git",
-        &[
-            "ls-remote",
-            "origin",
-            "refs/heads/stack/*",
-            "refs/heads/pr/*",
-            "refs/heads/cake/*",
-        ],
-    )?;
+    let patterns: Vec<String> = crate::signed::SLICE_BRANCH_PREFIXES
+        .iter()
+        .map(|p| format!("refs/heads/{p}*"))
+        .collect();
+    let mut args = vec!["ls-remote", "origin"];
+    args.extend(patterns.iter().map(String::as_str));
+    let out = run(dir, "git", &args)?;
     Ok(out
         .lines()
         .filter_map(|l| {
@@ -555,11 +551,8 @@ fn serve_pass(
     let trunks = cake_core::trunk::trunks(c, "origin", &trunk, &default)?;
     for b in baked["branches"].as_array().into_iter().flatten() {
         let branch = b["branch"].as_str().unwrap_or("");
-        if !["stack/", "pr/", "cake/"]
-            .iter()
-            .any(|p| branch.starts_with(p))
-        {
-            bail!("{branch}: not a slice branch (stack/*, pr/*, cake/*); nothing pushed");
+        if !crate::signed::is_slice_branch(branch) {
+            bail!("{branch}: not a slice branch (pr/*, stack/*, cake/*, quality/*); nothing pushed");
         }
         // absent then: the push must not find one now
         let lease = leases.get(branch).map(String::as_str).unwrap_or("");
