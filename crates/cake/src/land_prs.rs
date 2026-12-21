@@ -60,6 +60,8 @@ pub const SIGNED_WAITING: &str = "signed-waiting";
 pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
+/// The stop reason of a pull request whose auto-merge cake could not disable: it is not merged.
+pub const AUTO_MERGE_ARMED: &str = "GitHub's auto-merge is still armed";
 
 const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
 
@@ -336,6 +338,24 @@ pub struct View {
     pub merge_commit: String,
     /// who opened it (`user.login`)
     pub author: String,
+    /// GitHub's auto-merge is armed on it (`auto_merge` is not null)
+    pub auto_merge: bool,
+    /// its labels' names
+    pub labels: Vec<String>,
+}
+
+impl View {
+    /// A hold-exception pull request waiting on its staging base: it carries the
+    /// [`crate::pr_open::HOLD_EXCEPTION_LABEL`] label (the canonical marker) and its base is
+    /// [`crate::pr_open::staging_branch`] of `trunk`. It is pointed at the trunk only just before
+    /// the merge.
+    pub fn staged_for(&self, trunk: &str) -> bool {
+        self.base == crate::pr_open::staging_branch(trunk)
+            && self
+                .labels
+                .iter()
+                .any(|l| l == crate::pr_open::HOLD_EXCEPTION_LABEL)
+    }
 }
 
 pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
@@ -355,6 +375,11 @@ pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
             .is_some_and(|f| f.eq_ignore_ascii_case(repo)),
         merge_commit: text(&v["merge_commit_sha"]),
         author: text(&v["user"]["login"]),
+        auto_merge: !v["auto_merge"].is_null(),
+        labels: v["labels"]
+            .as_array()
+            .map(|a| a.iter().map(|l| text(&l["name"])).collect())
+            .unwrap_or_default(),
     };
     if view.state.is_empty() || view.branch.is_empty() || !trunk::is_commit_id(&view.head) {
         bail!("GitHub's answer for pull request {n} names no state, no branch or no head commit");
@@ -1578,7 +1603,9 @@ impl Land {
     /// against must be the one whose branch is its base. Anything else would put the base
     /// branch's change on the trunk under this pull request's name.
     fn base_is_sound(&self, view: &View, built: &Built) -> std::result::Result<(), Stop> {
-        if view.base == self.trunk {
+        // a hold-exception pull request on its staging base is built on the trunk like any other,
+        // and is pointed at the trunk just before its merge
+        if view.base == self.trunk || (view.staged_for(&self.trunk) && built.stacked_on.is_none()) {
             return Ok(());
         }
         let parent_branch = match built.stacked_on {
@@ -1879,7 +1906,40 @@ impl Land {
         self.audit_after(n, "pushed", head, &signed, &view.branch);
         self.rec.phase(runs::PUSHED);
         eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
+        // the belt: a push can arm GitHub's auto-merge (a `synchronize` workflow), and only
+        // cake's own merge may land it
+        let after = self.hub.view(n).map_err(|e| acting(format!("{e:#}")))?;
+        self.disarm(n, &after, "after the push")?;
         Ok(signed)
+    }
+
+    /// The belt: GitHub's auto-merge, when armed on the pull request `view` shows, is disabled
+    /// (GraphQL `disablePullRequestAutoMerge`; REST has none) and read again. Still armed is a
+    /// stop: it is not merged. Each disarm is an audit line.
+    fn disarm(&self, n: u64, view: &View, when: &str) -> std::result::Result<(), Stop> {
+        if !view.auto_merge {
+            return Ok(());
+        }
+        let (st, v) = self
+            .hub
+            .send(
+                "POST",
+                "/graphql".to_string(),
+                json!({
+                    "query": "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { autoMergeRequest { enabledAt } } } }",
+                    "variables": { "id": view.node_id },
+                }),
+            )
+            .map_err(|e| acting(format!("{e:#}")))?;
+        let again = self.hub.view(n).map_err(|e| acting(format!("{e:#}")))?;
+        if again.auto_merge {
+            return Err(acting(format!(
+                "{AUTO_MERGE_ARMED} {when}: cake asked GitHub to disable it (HTTP {st}: {v}), and it is still armed. It is not merged; the signed commit stays on its branch"
+            )));
+        }
+        self.audit_after(n, "disarmed", &view.head, "", when);
+        eprintln!("{n}: GitHub's auto-merge was armed {when}; disabled it");
+        Ok(())
     }
 
     /// `git diff-tree -r -z --no-renames old new`, as git wrote it.
@@ -2356,7 +2416,10 @@ impl Land {
                                         )));
                                     }
                                 }
-                                self.repoint(n, &view)?;
+                                // a hold-exception one stays on its staging base until its merge
+                                if !view.staged_for(&self.trunk) {
+                                    self.repoint(n, &view)?;
+                                }
                                 signed = Some(s);
                             }
                             next_tree = t;
@@ -2441,7 +2504,11 @@ impl Land {
             }
         };
         o.signed_head = Some(new.clone());
-        self.repoint(n, &view)?;
+        // a hold-exception pull request stays on its staging base, where the auto-merge workflow
+        // does not run (it arms only pull requests based on the default branch), until its merge
+        if !view.staged_for(&self.trunk) {
+            self.repoint(n, &view)?;
+        }
         self.wait_for_checks(n, &new)?;
         let again = self.hub.view(n)?;
         if again.draft {
@@ -2454,7 +2521,16 @@ impl Land {
         // one more reading, for a check that started while GitHub was deciding
         self.wait_for_checks(n, &new)?;
         // the merge goes where the pull request points: read that once more
-        let last = self.hub.view(n)?;
+        let mut last = self.hub.view(n)?;
+        // a hold-exception pull request is pointed at the trunk now, after every check, and
+        // GitHub is asked again whether it can merge there
+        if last.staged_for(&self.trunk) {
+            self.repoint(n, &last)?;
+            self.wait_mergeable(n, &new)?;
+            last = self.hub.view(n)?;
+        }
+        // the belt, once more: nothing but this merge may land it
+        self.disarm(n, &last, "just before the merge")?;
         if last.base != self.trunk {
             return Err(stopped(format!(
                 "its base is {} just before the merge, not {}. It is not merged; the signed commit stays on its branch",

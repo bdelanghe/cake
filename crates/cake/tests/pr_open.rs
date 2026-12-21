@@ -62,6 +62,7 @@ fn world() -> W {
         format!(
             "#!/bin/sh\nroot='{root}'\necho \"gh $*\" >> \"$root/calls.log\"\ncase \"$*\" in\n\
              *'POST repos/o/r/pulls '*) cat > \"$root/posted.json\"; printf 'HTTP/2.0 201 Created\\n\\n{{\"number\":7,\"html_url\":\"https://github.com/o/r/pull/7\"}}' ;;\n\
+             *'POST repos/o/r/issues/7/labels '*) cat > \"$root/labels.json\"; printf 'HTTP/2.0 200 OK\\n\\n[]' ;;\n\
              *'GET repos/o/r/pulls?'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n%s' \"$(cat \"$root/open\")\" ;;\n\
              *'GET repos/o/r -i'*) cat > /dev/null; printf 'HTTP/2.0 200 OK\\n\\n{{\"default_branch\":\"main\",\"full_name\":\"o/r\"}}' ;;\n\
              *) cat > /dev/null; printf 'HTTP/2.0 404 Not Found\\n\\n{{}}' ;;\n\
@@ -196,5 +197,60 @@ fn a_branch_that_is_not_a_fast_forward_of_origins_is_refused() {
     let o = w.cake("o/r", "bump", &["--apply"]);
     assert!(!o.status.success() && text(&o).contains("not a fast-forward"), "{}", text(&o));
     assert_eq!(w.origin_has("bump"), Some(pushed));
+    assert!(w.posted().is_none());
+}
+
+const STAGING: &str = "cake-staging/main";
+
+#[test]
+fn hold_exception_opens_on_the_staging_base_with_the_label_and_the_intent_line() {
+    let w = world();
+    let main = w.origin_has("main").unwrap();
+    // dry: the staging push is said, and nothing is sent
+    let o = w.cake("o/r", "bump", &["--hold-exception", "intent/42"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("would push (staging base): git"), "{out}");
+    assert!(out.contains(&format!("--force-with-lease=refs/heads/{STAGING}:")), "{out}");
+    assert_eq!(w.origin_has(STAGING), None);
+    assert!(w.posted().is_none());
+    let o = w.cake("o/r", "bump", &["--hold-exception", "intent/42", "--apply"]);
+    assert!(o.status.success(), "{}", text(&o));
+    // created at the default branch's tip
+    assert_eq!(w.origin_has(STAGING), Some(main));
+    let p = w.posted().unwrap();
+    assert_eq!(p["base"], STAGING);
+    assert_eq!(p["body"], "bumps the lock\n\nHold-exception: intent/42\n");
+    let labels: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(w.t.path().join("labels.json")).unwrap()).unwrap();
+    assert_eq!(labels, serde_json::json!({ "labels": ["hold-exception"] }));
+}
+
+#[test]
+fn the_staging_base_moves_only_by_a_fast_forward() {
+    // behind the default branch: fast-forwarded to its tip
+    let w = world();
+    git(&w.work, &["push", "-q", "origin", &format!("main:refs/heads/{STAGING}")]);
+    git(&w.work, &["checkout", "-q", "main"]);
+    let next = commit(&w.work, "other.txt", "x\n");
+    git(&w.work, &["push", "-q", "origin", "main"]);
+    git(&w.work, &["checkout", "-q", "bump"]);
+    let o = w.cake("o/r", "bump", &["--hold-exception", "intent/42", "--apply"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(w.origin_has(STAGING), Some(next));
+    // diverged: refused, never forced; nothing pushed or opened
+    let w = world();
+    git(&w.work, &["checkout", "-q", "-b", "side", "main"]);
+    let side = commit(&w.work, "side.txt", "s\n");
+    git(&w.work, &["push", "-q", "origin", &format!("side:refs/heads/{STAGING}")]);
+    git(&w.work, &["checkout", "-q", "bump"]);
+    let o = w.cake("o/r", "bump", &["--hold-exception", "intent/42", "--apply"]);
+    assert!(
+        !o.status.success() && text(&o).contains("moves only by a fast-forward"),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(w.origin_has(STAGING), Some(side));
+    assert_eq!(w.origin_has("bump"), None);
     assert!(w.posted().is_none());
 }
