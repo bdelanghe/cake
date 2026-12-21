@@ -443,6 +443,7 @@ fn options(dir: &Path, upstream: String) -> Options {
         },
         passthrough: false,
         pools: Vec::new(),
+        gated: Vec::new(),
     }
 }
 
@@ -1127,6 +1128,7 @@ async fn the_hub_refuses_a_listener_off_this_machine_and_a_live_socket() {
         pace: PaceOptions::default(),
         passthrough: false,
         pools: Vec::new(),
+        gated: Vec::new(),
     };
     let e = Hub::bind(opts(None, "0.0.0.0:0")).await.err().unwrap();
     assert!(format!("{e}").contains("not a loopback address"), "{e}");
@@ -2197,4 +2199,44 @@ async fn with_no_kept_copy_githubs_rate_limit_refusal_comes_through_unchanged() 
     assert_eq!(retry_after(&head), 1);
     assert_eq!(body, r#"{"message":"API rate limit exceeded"}"#);
     assert_eq!(lines(&hub.log).last().unwrap().get("cache"), None);
+}
+
+#[tokio::test]
+async fn a_gated_owner_gets_a_pull_request_opened_and_no_other_write_is_sent() {
+    let (upstream, seen, rates) = fake_github().await;
+    let hub = bind_on(format!("http://{upstream}"), seen, rates, |o| {
+        o.gated = vec!["bounded-systems".to_string()];
+    })
+    .await;
+    // a merge, a settings change, a ref written through the API, an org call: each refused
+    // with a 403 by the hub, on the socket and on TCP, and never sent
+    for (m, p) in [
+        ("PUT", "/repos/bounded-systems/site/pulls/7/merge"),
+        ("PATCH", "/repos/bounded-systems/site"),
+        ("POST", "/repos/bounded-systems/site/git/refs"),
+        ("POST", "/orgs/bounded-systems/repos"),
+    ] {
+        let (status, _, body) = on_socket(&hub.socket, m, p, &[], "{}").await;
+        assert_eq!(status, 403, "{m} {p}: {body}");
+        assert!(body.contains("nothing was sent"), "{body}");
+        let (status, _, _) = on_tcp(hub.tcp, m, p, &[("X-Cake-Hub-Key", hub.tcp.key)], "{}").await;
+        assert_eq!(status, 403, "{m} {p} on TCP");
+    }
+    assert_eq!(hub.seen.lock().unwrap().len(), 0, "no refused write reached GitHub");
+    let logged = lines(&hub.log);
+    assert_eq!(
+        logged.iter().filter(|l| l["status"] == 403 && l["from"] == "hub" && l["refused"] == "gate").count(),
+        8,
+        "{logged:?}"
+    );
+    // opening a pull request, a read, and another owner's merge go on
+    let sent = |n: usize| assert_eq!(hub.seen.lock().unwrap().len(), n);
+    let (status, _, _) = on_socket(&hub.socket, "POST", "/repos/bounded-systems/site/pulls", &[], "{}").await;
+    assert_ne!(status, 403);
+    sent(1);
+    on_socket(&hub.socket, "GET", "/repos/bounded-systems/site", &[], "").await;
+    sent(2);
+    let (status, _, _) = on_socket(&hub.socket, "PUT", "/repos/bdelanghe/cake/pulls/7/merge", &[], "{}").await;
+    assert_ne!(status, 403);
+    sent(3);
 }

@@ -29,6 +29,7 @@
 mod budget;
 mod cache;
 mod forward;
+pub mod gate;
 pub mod gh_config;
 pub mod lease;
 mod pace;
@@ -77,6 +78,7 @@ pub use pace::{
     SECONDARY_HOLD, limited, may_write,
 };
 pub use pool::{MINT_EVERY, POOL_HEADER, PoolCommands, PoolLayer, Pooled, is_token, path_owner};
+pub use gate::Gate;
 pub use spend::{Book, Entry, Rate, SPEND_PATH, Spend, SpendLayer, graphql_operation, named_operation, rate, totals};
 pub use who::{CALLER_HEADER, Caller, KEY_HEADER, KIND_HEADER, Peer, Who, WhoLayer, admit, kind, process_name};
 
@@ -455,6 +457,10 @@ pub struct Options {
     /// GitHub App read pools: an owner, and the program (with its first arguments) that prints a
     /// read-only installation token for it when run with the owner. Empty: no pool, no change.
     pub pools: PoolCommands,
+    /// owners and owner/repo names whose REST writes are kept to opening a pull request
+    /// ([`gate`]; `cake hub proxy` passes those whose push policy rule has an `allow`). Empty: no
+    /// gate, no change.
+    pub gated: Vec<String>,
 }
 
 /// A hub with its listeners bound, not yet serving.
@@ -477,6 +483,8 @@ pub struct Hub {
     pools: Vec<String>,
     stack: Stack,
 }
+    /// the owner gate every request passes after it is let in ([`gate`])
+    gate: Arc<Gate>,
 
 /// Bind the socket at `p`, readable and writable by this user only, in a directory
 /// [`private_dir`] has already checked. A socket file left by a hub that is gone is replaced;
@@ -585,6 +593,7 @@ impl Hub {
             pools,
             stack,
         })
+            gate: Arc::new(Gate::new(o.gated)),
     }
 
     /// The file TCP callers read the key from, when there is a TCP listener.
@@ -662,11 +671,11 @@ impl Hub {
     pub async fn run(self) {
         let mut tasks = vec![];
         if let Some((l, _)) = self.unix {
-            tasks.push(tokio::spawn(accept_unix(l, self.stack.clone(), self.book.clone())));
+            tasks.push(tokio::spawn(accept_unix(l, self.stack.clone(), self.book.clone(), self.gate.clone())));
         }
         if let Some(l) = self.tcp {
             let key = self.key.as_ref().map(|(_, k)| k.clone());
-            tasks.push(tokio::spawn(accept_tcp(l, key, self.stack.clone(), self.book.clone())));
+            tasks.push(tokio::spawn(accept_tcp(l, key, self.stack.clone(), self.book.clone(), self.gate.clone())));
         }
         for t in tasks {
             let _ = t.await;
@@ -697,6 +706,7 @@ struct Conn {
     book: Arc<Book>,
     inner: Stack,
 }
+    gate: Arc<Gate>,
 
 impl Service<Request<Incoming>> for Conn {
     type Response = Response<Body>;
@@ -752,6 +762,30 @@ impl Service<Request<Incoming>> for Conn {
             }
             return Box::pin(async move { Ok(refuse(status, why)) });
         }
+        // a let-in caller's write to a gated owner: only a pull request is opened there
+        if let Err((status, why)) = self.gate.check(&parts.method, parts.uri.path()) {
+            let caller = who::name(
+                Some(&self.peer),
+                parts.headers.get(CALLER_HEADER).and_then(|v| v.to_str().ok()),
+                parts.headers.get(USER_AGENT).and_then(|v| v.to_str().ok()),
+                process_name,
+            );
+            self.book.record(Entry {
+                ts: now(),
+                caller,
+                method: parts.method.to_string(),
+                path: parts.uri.path().to_string(),
+                op: None,
+                status: status.as_u16(),
+                from: spend::BY_HUB,
+                rate: Rate::default(),
+                ms: 0,
+                refused: Some("gate".to_string()),
+                cache: None,
+                token: None,
+            });
+            return Box::pin(async move { Ok(refuse(status, why)) });
+        }
         parts.extensions.insert(self.peer.clone());
         let body = body.map_err(|e| Box::new(e) as BoxError).boxed_unsync();
         Box::pin(self.inner.call(Request::from_parts(parts, body)))
@@ -778,7 +812,7 @@ where
 /// Pause after a failed accept (out of file descriptors, say) instead of spinning.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 
-async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
+async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>, gate: Arc<Gate>) {
     let me = my_uid();
     loop {
         let stream = match l.accept().await {
@@ -801,12 +835,13 @@ async fn accept_unix(l: UnixListener, stack: Stack, book: Arc<Book>) {
             key: None,
             book: book.clone(),
             inner: stack.clone(),
+            gate: gate.clone(),
         };
         tokio::spawn(serve_connection(stream, conn));
     }
 }
 
-async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: Arc<Book>) {
+async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: Arc<Book>, gate: Arc<Gate>) {
     loop {
         let (stream, addr) = match l.accept().await {
             Ok(s) => s,
@@ -821,6 +856,7 @@ async fn accept_tcp(l: TcpListener, key: Option<Arc<str>>, stack: Stack, book: A
             key: key.clone(),
             book: book.clone(),
             inner: stack.clone(),
+            gate: gate.clone(),
         };
         tokio::spawn(serve_connection(stream, conn));
     }

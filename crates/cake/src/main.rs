@@ -2425,6 +2425,9 @@ fn cake_main() -> Result<()> {
                 pace: hub::PaceOptions::default(),
                 passthrough,
                 pools,
+                // the owners whose push policy rule has an allow list: their REST writes are
+                // kept to opening a pull request (cake-gh hub::gate)
+                gated: push_policy::Policy::compiled()?.limited(),
             };
             hub::serve(opts, |h| cake_core::redacted_eprintln!("{}", h.describe(&upstream)))?;
         }

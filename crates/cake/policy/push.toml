@@ -8,8 +8,23 @@
 # needs no signature. `signature = "required"` refuses the unsigned push and names the rule; the
 # push is then Bobby's signed order (docs/signing.md). A required rule must name its `signers`.
 # A policy that cannot be read refuses every push (fail closed).
+#
+# `allow` lists the only acts cake does where the rule matches: "push-branch" (a plain push, no
+# force and no lease, of a branch that is not the trunk: cake pr push) and "pr-open" (open a ready
+# pull request: cake pr open). Every other verb that writes there is refused: stand --push and
+# watch (leased pushes), land, restack. The hub keeps the same owners' REST API writes to
+# POST /repos/<owner>/<repo>/pulls (no merge, no settings, no admin). Adding an act to an allow
+# list, or removing the list, widens it and is Bobby's to sign. A required rule takes no allow.
 
 [[rule]]
 match = "empathic"
 signature = "required"
 signers = ["bobby"]
+
+# bounded-systems: the hub's GitHub credential is bdelanghe's, an admin there. This rule is the
+# one widening Bobby signs for it, in place of a GitHub scope change: push a non-default branch
+# and open a pull request, nothing else.
+[[rule]]
+match = "bounded-systems"
+signature = "none"
+allow = ["push-branch", "pr-open"]

@@ -360,6 +360,10 @@ fn signature_needed(
     let gr = cake_sign::repo_name(github_repo)?;
     let url = one_url(repo, remote)?;
     let named = github_name(&url);
+    // a rule with an allow list (policy/push.toml): stand --push pushes with a lease, which is
+    // none of its acts, declared or not
+    let names = [gr.as_str(), named.as_deref().unwrap_or(gr.as_str())];
+    crate::push_policy::refuse("stand --push", policy, &names, Some(url.as_str()), None)?;
     let rule = policy
         .required_for(&gr)
         .or_else(|| named.as_deref().and_then(|n| policy.required_for(n)))
@@ -427,6 +431,7 @@ fn github_says(policy: &Policy, github: &str, gr: &str, declared: bool) -> Resul
             "GitHub answers {gr} with {full}: the repository was renamed or transferred, so the push would land somewhere --github-repo does not name. Point the remote and --github-repo at {full}; nothing was sent"
         );
     }
+    crate::push_policy::refuse("stand --push", policy, &[full.as_str()], None, None)?;
     Ok(r.default_branch)
 }
 

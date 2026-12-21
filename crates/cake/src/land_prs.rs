@@ -155,6 +155,9 @@ fn restacked_may_push(
     new: &str,
     verify: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    // a rule with an allow list (policy/push.toml): a restack's leased push is none of its acts,
+    // signed or not
+    crate::push_policy::refuse("land", policy, &[repo], Some(url), None)?;
     if let Some(r) = policy.required_for(repo).or_else(|| policy.required_in_url(url)) {
         verify().with_context(|| {
             format!(
@@ -3171,6 +3174,10 @@ fn run_recorded(
     // from it and the sealed push goes to it. Only a test build reads CAKE_LAND_REMOTE there;
     // the packaged binary's remote is GitHub's.
     let url = cake_core::seal::remote_url(&queue.repo)?;
+    // a rule with an allow list (policy/push.toml): landing (a signed push, a merge) is none of
+    // its acts; refused before anything is signed or sent
+    let push_policy = crate::push_policy::Policy::compiled()?;
+    crate::push_policy::refuse("land", &push_policy, &[queue.repo.as_str()], Some(url.as_str()), None)?;
     // GitHub signs as the account gh acts as, never with Bobby's pinned key: where his
     // signature is required, --signer github is refused before anything is signed
     if signer == Signer::GitHub {
