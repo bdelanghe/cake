@@ -1993,6 +1993,7 @@ fn main() -> Result<()> {
                 "--repo",
                 "--remote",
                 "--github",
+                "--hold-exception",
             ] {
                 valued(&args, f)?;
             }
@@ -2004,7 +2005,7 @@ fn main() -> Result<()> {
             );
             if gh_repo.is_empty() || head.is_empty() || title.is_empty() || body_file.is_empty() {
                 bail!(
-                    "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--apply]"
+                    "usage: cake pr open --github-repo o/r --head B --title T --body-file F [--base main] [--repo R] [--remote origin] [--github gh] [--hold-exception INTENT] [--apply]"
                 );
             }
             let body = std::fs::read_to_string(&body_file)
@@ -2015,6 +2016,7 @@ fn main() -> Result<()> {
                 arg(&args, "--remote", "origin"),
                 github_base(&args),
             );
+            let hold = arg(&args, "--hold-exception", "");
             let apply = args.iter().any(|a| a == "--apply");
             let out = pr_open::run(&pr_open::Opts {
                 repo: std::path::Path::new(&repo),
@@ -2027,8 +2029,12 @@ fn main() -> Result<()> {
                 body: &body,
                 apply,
                 push_policy: None,
+                hold_exception: (!hold.is_empty()).then_some(hold.as_str()),
             })?;
             let pushed = if apply { "pushed" } else { "would push" };
+            if let Some(a) = &out.staging_push {
+                println!("{pushed} (staging base): git -C {repo} {}", a.join(" "));
+            }
             match &out.push {
                 Some(a) => println!("{pushed}: git -C {repo} {}", a.join(" ")),
                 None => println!("nothing to push: {remote} already holds {head}"),

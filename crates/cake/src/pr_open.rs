@@ -15,6 +15,14 @@
 //! - The pull request is ready (no `draft` field), with no reviewers and no assignees.
 //! - A dry run unless `apply`: it reads, checks everything above, and says the push and the pull
 //!   request it would make.
+//!
+//! With `--hold-exception <intent ref>` (a pull request landed during an org hold under a signed
+//! intent): the base is [`staging_branch`] of the default branch, which the bounded-systems
+//! auto-merge workflow does not arm (it runs only for pull requests based on the default branch).
+//! The staging branch is created at, or fast-forwarded to, the default branch's tip by a leased
+//! push just before the head's, never forced; the body ends with `Hold-exception: <intent ref>`
+//! and the pull request gets the [`HOLD_EXCEPTION_LABEL`] label, the canonical marker that
+//! `cake land` reads to point it at the trunk only just before its merge.
 
 use std::path::Path;
 use std::process::Command;
@@ -38,11 +46,28 @@ pub struct Opts<'a> {
     pub apply: bool,
     /// the push policy's text; `None` is the compiled policy/push.toml (tests pass their own)
     pub push_policy: Option<&'a str>,
+    /// `--hold-exception`: the signed intent this pull request lands under during a hold
+    pub hold_exception: Option<&'a str>,
+}
+
+/// The label that marks a hold-exception pull request: the canonical marker `cake land` reads.
+pub const HOLD_EXCEPTION_LABEL: &str = "hold-exception";
+/// The body line that names a hold-exception pull request's intent (for people; not read).
+pub const HOLD_EXCEPTION_LINE: &str = "Hold-exception:";
+/// A hold-exception pull request's base: this, then the default branch's name.
+pub const STAGING_PREFIX: &str = "cake-staging/";
+
+/// The staging base of a hold-exception pull request on `default_branch`.
+pub fn staging_branch(default_branch: &str) -> String {
+    format!("{STAGING_PREFIX}{default_branch}")
 }
 
 /// What `run` did or would do.
 #[derive(Debug)]
 pub struct Outcome {
+    /// `--hold-exception`: git's arguments for the push that creates or fast-forwards the staging
+    /// base to the default branch's tip; `None`: it is there already, or no hold exception
+    pub staging_push: Option<Vec<String>>,
     /// git's arguments for the push; `None`: origin already holds the head's commit
     pub push: Option<Vec<String>>,
     /// the `POST /repos/{o}/{r}/pulls` body
@@ -127,9 +152,73 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     let trunks = cake_core::trunk::trunks(o.repo, o.remote, o.base, &r.default_branch)?;
     cake_core::trunk::refuse("pr open", o.head, &trunks)?;
     let refs = crate::remote_refs::RemoteRefs::new(o.remote, o.github, |args| git(o.repo, args));
-    if refs.branch(o.base)?.is_none() {
-        bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
+    if o.head.starts_with(STAGING_PREFIX) {
+        bail!(
+            "pr open: `{}` is a staging base, which moves only to its trunk's tip; nothing was sent",
+            o.head
+        );
     }
+    let Some(base_tip) = refs.branch(o.base)? else {
+        bail!("{} has no branch {}; nothing was sent", o.remote, o.base);
+    };
+    // a hold exception: the base is the staging branch, at the default branch's tip
+    let mut staging_push = None;
+    let pr_base = match o.hold_exception {
+        None => o.base.to_string(),
+        Some(intent) => {
+            let intent = intent.trim();
+            if intent.is_empty() || intent.contains('\n') {
+                bail!("--hold-exception needs the intent's reference, on one line; nothing was sent");
+            }
+            if o.base != r.default_branch {
+                bail!(
+                    "--hold-exception lands on {}'s default branch {}, not on --base {}; nothing was sent",
+                    gr,
+                    r.default_branch,
+                    o.base
+                );
+            }
+            let staging = staging_branch(o.base);
+            if git(o.repo, &["cat-file", "-e", &format!("{base_tip}^{{commit}}")]).is_err() {
+                bail!(
+                    "this clone lacks {}'s {} tip {base_tip} (fetch it), and the staging base {staging} is moved to it; nothing was sent",
+                    o.remote,
+                    o.base
+                );
+            }
+            let there = refs.branch(&staging)?;
+            if there.as_deref() != Some(base_tip.as_str()) {
+                if let Some(t) = &there
+                    && git(o.repo, &["merge-base", "--is-ancestor", t, &base_tip]).is_err()
+                {
+                    bail!(
+                        "{}'s {staging} is at {t}, which {} at {base_tip} does not contain: it moves only by a fast-forward, and cake never forces it; nothing was sent",
+                        o.remote,
+                        o.base
+                    );
+                }
+                staging_push = Some(cake_core::trunk::push_args(
+                    "pr open",
+                    &cake_core::trunk::Push {
+                        remote: o.remote,
+                        branch: &staging,
+                        lease: there.as_deref().unwrap_or(""),
+                        source: &base_tip,
+                    },
+                    &trunks,
+                )?);
+            }
+            staging
+        }
+    };
+    let body = match o.hold_exception {
+        None => o.body.to_string(),
+        Some(intent) => {
+            let text = o.body.trim_end();
+            let gap = if text.is_empty() { "" } else { "\n\n" };
+            format!("{text}{gap}{HOLD_EXCEPTION_LINE} {}\n", intent.trim())
+        }
+    };
     let local = git(
         o.repo,
         &["rev-parse", "--verify", &format!("refs/heads/{}^{{commit}}", o.head)],
@@ -185,13 +274,24 @@ pub fn run(o: &Opts) -> Result<Outcome> {
         );
     }
     // ready: no `draft` field (cake-gh lib.rs, "every PR opens ready"); no reviewers or assignees
-    let pr = json!({"head": o.head, "base": o.base, "title": o.title, "body": o.body});
+    let pr = json!({"head": o.head, "base": pr_base, "title": o.title, "body": body});
     if !o.apply {
         return Ok(Outcome {
+            staging_push,
             push,
             pr,
             opened: None,
         });
+    }
+    if let Some(a) = &staging_push {
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        git(o.repo, &args)?;
+        if refs.branch(&pr_base)?.as_deref() != Some(base_tip.as_str()) {
+            bail!(
+                "{} does not hold {base_tip} on {pr_base} after the push; nothing else was pushed and no pull request was opened",
+                o.remote
+            );
+        }
     }
     if let Some(a) = &push {
         let args: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -210,7 +310,21 @@ pub fn run(o: &Opts) -> Result<Outcome> {
     }
     let n = made["number"].as_u64().unwrap_or(0);
     let link = made["html_url"].as_str().unwrap_or("").to_string();
+    if o.hold_exception.is_some() {
+        let (st, said) = send(
+            o.github,
+            "POST",
+            format!("/repos/{gr}/issues/{n}/labels"),
+            json!({ "labels": [HOLD_EXCEPTION_LABEL] }),
+        )?;
+        if st >= 300 {
+            bail!(
+                "opened #{n} {link} on {pr_base}, but the label {HOLD_EXCEPTION_LABEL} was not set ({st}: {said}): cake land stops it at its base until it carries the label"
+            );
+        }
+    }
     Ok(Outcome {
+        staging_push,
         push,
         pr,
         opened: Some((n, link)),
@@ -241,6 +355,7 @@ mod tests {
             body: "",
             apply: false,
             push_policy: None,
+            hold_exception: None,
         })
         .unwrap();
         assert!(out.push.is_none());

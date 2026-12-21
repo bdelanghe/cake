@@ -60,6 +60,8 @@ pub const SIGNED_WAITING: &str = "signed-waiting";
 pub const CONFLICT: &str = "conflict";
 pub const STOPPED: &str = "stopped";
 pub const NOT_REACHED: &str = "not-reached";
+/// The stop reason of a pull request whose auto-merge cake could not disable: it is not merged.
+pub const AUTO_MERGE_ARMED: &str = "GitHub's auto-merge is still armed";
 
 const USAGE: &str = "usage: cake land --queue <file.toml> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]\n       cake land --github-repo owner/name --prs 218,219@<head commit> [--apply] [--one-at-a-time] [--json] [--state DIR] [--heads-from FILE]... [--at N@HEAD,...] [--signer git|github] [--github gh]";
 
@@ -336,10 +338,32 @@ pub struct View {
     pub merge_commit: String,
     /// who opened it (`user.login`)
     pub author: String,
+    /// GitHub's auto-merge is armed on it (`auto_merge` is not null)
+    pub auto_merge: bool,
+    /// its labels' names
+    pub labels: Vec<String>,
+}
+
+impl View {
+    /// A hold-exception pull request waiting on its staging base: it carries the
+    /// [`crate::pr_open::HOLD_EXCEPTION_LABEL`] label (the canonical marker) and its base is
+    /// [`crate::pr_open::staging_branch`] of `trunk`. It is pointed at the trunk only just before
+    /// the merge.
+    pub fn staged_for(&self, trunk: &str) -> bool {
+        self.base == crate::pr_open::staging_branch(trunk)
+            && self
+                .labels
+                .iter()
+                .any(|l| l == crate::pr_open::HOLD_EXCEPTION_LABEL)
+    }
 }
 
 pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
     let text = |x: &Value| x.as_str().unwrap_or("").to_string();
+    // an answer without the field is not an answer of "not armed": the belt needs the truth
+    if v.get("auto_merge").is_none() {
+        bail!("GitHub's answer for pull request {n} has no auto_merge field, so whether auto-merge is armed is unknown");
+    }
     let view = View {
         state: text(&v["state"]),
         merged: v["merged"] == true || !v["merged_at"].is_null(),
@@ -355,6 +379,11 @@ pub fn view_of(repo: &str, n: u64, v: &Value) -> Result<View> {
             .is_some_and(|f| f.eq_ignore_ascii_case(repo)),
         merge_commit: text(&v["merge_commit_sha"]),
         author: text(&v["user"]["login"]),
+        auto_merge: !v["auto_merge"].is_null(),
+        labels: v["labels"]
+            .as_array()
+            .map(|a| a.iter().map(|l| text(&l["name"])).collect())
+            .unwrap_or_default(),
     };
     if view.state.is_empty() || view.branch.is_empty() || !trunk::is_commit_id(&view.head) {
         bail!("GitHub's answer for pull request {n} names no state, no branch or no head commit");
@@ -1154,6 +1183,7 @@ fn default_state(repo: &str) -> Result<PathBuf> {
 
 /// Where the trunk's tip is kept in the clone.
 const TRUNK_REF: &str = "refs/cake-land/trunk";
+const STAGING_REF: &str = "refs/cake-land/staging";
 
 /// The landing's own bare clone.
 struct Git(PathBuf);
@@ -1233,6 +1263,19 @@ impl Git {
             &format!("+refs/heads/{trunk}:{TRUNK_REF}"),
         ])?;
         self.ok(&["rev-parse", "--verify", "-q", &format!("{TRUNK_REF}^{{commit}}")])
+    }
+
+    /// Fetch the tip of a staging branch; the commit it is at now. A branch that cannot be
+    /// fetched is an error: nothing is known about what it holds.
+    fn fetch_staging(&self, staging: &str) -> Result<String> {
+        self.ok(&[
+            "fetch",
+            "-q",
+            "--no-tags",
+            "origin",
+            &format!("+refs/heads/{staging}:{STAGING_REF}"),
+        ])?;
+        self.ok(&["rev-parse", "--verify", "-q", &format!("{STAGING_REF}^{{commit}}")])
     }
 
     /// Have one commit in the clone, by its id, and keep it (a ref of its own, so no gc drops it).
@@ -1573,12 +1616,39 @@ impl Land {
             && self.git.is_ancestor(&became, onto)?)
     }
 
+    /// A hold-exception pull request is landed on the trunk, and its staging base is then left
+    /// behind: that is sound only when the staging branch holds nothing the trunk lacks (the
+    /// same guard `base_is_sound` puts on any other base). A staging branch that cannot be
+    /// fetched, or that is ahead of the trunk, is a stop.
+    fn staging_is_sound(&self, view: &View, trunk_tip: &str) -> std::result::Result<(), Stop> {
+        if !view.staged_for(&self.trunk) {
+            return Ok(());
+        }
+        let tip = self.git.fetch_staging(&view.base).map_err(|e| {
+            stopped(format!(
+                "its base {} could not be fetched to check that the trunk holds all of it: {e:#}",
+                view.base
+            ))
+        })?;
+        if !self.git.is_ancestor(&tip, trunk_tip)? {
+            return Err(stopped(format!(
+                "its base {} holds commits that {} does not ({}): landing would drop them from the staging branch's history. Land or remove them first",
+                view.base,
+                self.trunk,
+                short(&tip)
+            )));
+        }
+        Ok(())
+    }
+
     /// A pull request whose base is not the trunk may be landed only as the child of a pull
     /// request that landed (or lands earlier in this queue): the one its tree was built
     /// against must be the one whose branch is its base. Anything else would put the base
     /// branch's change on the trunk under this pull request's name.
     fn base_is_sound(&self, view: &View, built: &Built) -> std::result::Result<(), Stop> {
-        if view.base == self.trunk {
+        // a hold-exception pull request on its staging base is built on the trunk like any other,
+        // and is pointed at the trunk just before its merge
+        if view.base == self.trunk || (view.staged_for(&self.trunk) && built.stacked_on.is_none()) {
             return Ok(());
         }
         let parent_branch = match built.stacked_on {
@@ -1879,7 +1949,97 @@ impl Land {
         self.audit_after(n, "pushed", head, &signed, &view.branch);
         self.rec.phase(runs::PUSHED);
         eprintln!("{n}: sent {} to {}", short(&signed), view.branch);
+        // the belt: a push can arm GitHub's auto-merge (a `synchronize` workflow), and only
+        // cake's own merge may land it
+        let after = self.hub.view(n).map_err(|e| acting(format!("{e:#}")))?;
+        self.disarm(n, &after, "after the push")?;
         Ok(signed)
+    }
+
+    /// The belt: GitHub's auto-merge, when armed on the pull request `view` shows, is disabled
+    /// (GraphQL `disablePullRequestAutoMerge`; REST has none) and read again. Still armed is a
+    /// stop: it is not merged. Each disarm is an audit line.
+    fn disarm(&self, n: u64, view: &View, when: &str) -> std::result::Result<(), Stop> {
+        if !view.auto_merge {
+            return Ok(());
+        }
+        let (st, v) = self
+            .hub
+            .send(
+                "POST",
+                "/graphql".to_string(),
+                json!({
+                    "query": "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { autoMergeRequest { enabledAt } } } }",
+                    "variables": { "id": view.node_id },
+                }),
+            )
+            .map_err(|e| acting(format!("{e:#}")))?;
+        let again = self.hub.view(n).map_err(|e| acting(format!("{e:#}")))?;
+        if again.auto_merge {
+            return Err(acting(format!(
+                "{AUTO_MERGE_ARMED} {when}: cake asked GitHub to disable it (HTTP {st}: {v}), and it is still armed. Cake did not merge it, but GitHub may still merge it itself once its checks pass; the signed commit stays on its branch"
+            )));
+        }
+        self.audit_after(n, "disarmed", &view.head, "", when);
+        eprintln!("{n}: GitHub's auto-merge was armed {when}; disabled it");
+        Ok(())
+    }
+
+    /// After a stop that came once a hold-exception pull request had been pointed at the trunk:
+    /// auto-merge is disarmed, the pull request goes back to its staging base `base` (where the
+    /// org's auto-merge workflow does not arm it), and auto-merge is read and disarmed again.
+    /// A merged pull request is left alone. Each step is a log line and an audit line; a step that
+    /// fails is said, and the next still runs.
+    fn restore_staging(&self, n: u64, base: &str) {
+        let now = match self.hub.view(n) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{n}: after the stop, it could not be read to put it back on {base}: {e:#}");
+                self.audit_after(n, "restage-failed", "", "", &format!("read: {e:#}"));
+                return;
+            }
+        };
+        if now.merged {
+            eprintln!("{n}: merged already; not put back on {base}");
+            return;
+        }
+        if let Err(s) = self.disarm(n, &now, "after the stop, before it goes back to its staging base") {
+            eprintln!("{n}: {}", s.detail);
+        }
+        if now.base != base {
+            let sent = self.hub.send(
+                "PATCH",
+                format!("/repos/{}/pulls/{n}", self.hub.repo),
+                json!({ "base": base }),
+            );
+            match sent {
+                Ok((st, _)) if st < 300 => {
+                    eprintln!("{n}: after the stop, put back on {base}");
+                    self.audit_after(n, "restaged", &now.head, "", base);
+                }
+                Ok((st, v)) => {
+                    eprintln!(
+                        "{n}: after the stop, it could not be put back on {base} (HTTP {st}: {}); it stays on {}",
+                        said(&v),
+                        now.base
+                    );
+                    self.audit_after(n, "restage-failed", &now.head, "", &format!("HTTP {st}"));
+                }
+                Err(e) => {
+                    eprintln!("{n}: after the stop, it could not be put back on {base}: {e:#}");
+                    self.audit_after(n, "restage-failed", &now.head, "", &format!("{e:#}"));
+                }
+            }
+        }
+        // the retarget may have let the workflow arm it in the meantime
+        match self.hub.view(n) {
+            Ok(again) => {
+                if let Err(s) = self.disarm(n, &again, "after it went back to its staging base") {
+                    eprintln!("{n}: {}", s.detail);
+                }
+            }
+            Err(e) => eprintln!("{n}: after the stop, it could not be read again: {e:#}"),
+        }
     }
 
     /// `git diff-tree -r -z --no-renames old new`, as git wrote it.
@@ -2278,6 +2438,7 @@ impl Land {
             o.state = ALREADY_LANDED.to_string();
             return Ok(());
         }
+        self.staging_is_sound(&view, today)?;
         self.git.fetch_commit(&view.head)?;
         // step 3, on the simulated trunk
         let stood = self.stood(n, &view.head, sim)?;
@@ -2356,7 +2517,10 @@ impl Land {
                                         )));
                                     }
                                 }
-                                self.repoint(n, &view)?;
+                                // a hold-exception one stays on its staging base until its merge
+                                if !view.staged_for(&self.trunk) {
+                                    self.repoint(n, &view)?;
+                                }
                                 signed = Some(s);
                             }
                             next_tree = t;
@@ -2407,6 +2571,9 @@ impl Land {
             return Ok(());
         }
         let tip = self.git.fetch_trunk(&self.trunk)?;
+        // a hold-exception pull request's staging base must hold nothing the trunk lacks, whether
+        // or not its head is already one signed commit
+        self.staging_is_sound(&view, &tip)?;
         // what this run pushed is the head, whatever GitHub's pull request shows a moment later
         let candidate = match prepared {
             Some(s) => s.to_string(),
@@ -2441,7 +2608,11 @@ impl Land {
             }
         };
         o.signed_head = Some(new.clone());
-        self.repoint(n, &view)?;
+        // a hold-exception pull request stays on its staging base, where the auto-merge workflow
+        // does not run (it arms only pull requests based on the default branch), until its merge
+        if !view.staged_for(&self.trunk) {
+            self.repoint(n, &view)?;
+        }
         self.wait_for_checks(n, &new)?;
         let again = self.hub.view(n)?;
         if again.draft {
@@ -2454,14 +2625,38 @@ impl Land {
         // one more reading, for a check that started while GitHub was deciding
         self.wait_for_checks(n, &new)?;
         // the merge goes where the pull request points: read that once more
-        let last = self.hub.view(n)?;
-        if last.base != self.trunk {
-            return Err(stopped(format!(
-                "its base is {} just before the merge, not {}. It is not merged; the signed commit stays on its branch",
-                last.base, self.trunk
-            )));
-        }
-        if let Some(became) = self.merge(n, &new)? {
+        let mut last = self.hub.view(n)?;
+        // a hold-exception pull request is pointed at the trunk now, after every check, and
+        // GitHub is asked again whether it can merge there
+        // From the retarget on, every way out but the merge puts it back on its staging base
+        // and disarms auto-merge, so a stop never leaves it pointed at the trunk.
+        let staging = last.staged_for(&self.trunk).then(|| last.base.clone());
+        let tail = (|| -> std::result::Result<Option<String>, Stop> {
+            if staging.is_some() {
+                self.repoint(n, &last)?;
+                self.wait_mergeable(n, &new)?;
+                last = self.hub.view(n)?;
+            }
+            // the belt, once more: nothing but this merge may land it
+            self.disarm(n, &last, "just before the merge")?;
+            if last.base != self.trunk {
+                return Err(stopped(format!(
+                    "its base is {} just before the merge, not {}. It is not merged; the signed commit stays on its branch",
+                    last.base, self.trunk
+                )));
+            }
+            self.merge(n, &new)
+        })();
+        let merged = match tail {
+            Ok(m) => m,
+            Err(stop) => {
+                if let Some(base) = &staging {
+                    self.restore_staging(n, base);
+                }
+                return Err(stop);
+            }
+        };
+        if let Some(became) = merged {
             self.merged_as.insert(n, became);
         }
         o.state = LANDED.to_string();
@@ -3406,10 +3601,14 @@ mod tests {
         assert!(parse_heads(&format!("7 {A}\n")).is_err());
         let pr = json!({
             "state": "open", "merged": false, "title": "Fix it", "draft": true, "node_id": "PR_1",
-            "mergeable_state": "blocked",
+            "mergeable_state": "blocked", "auto_merge": null,
             "head": { "ref": "fix/it", "sha": A, "repo": { "full_name": "O/R" } },
             "base": { "ref": "main" },
         });
+        // an answer with no auto_merge field is an error, not "not armed" (the belt's input)
+        let mut no_field = pr.clone();
+        no_field.as_object_mut().unwrap().remove("auto_merge");
+        assert!(view_of("o/r", 7, &no_field).is_err());
         let v = view_of("o/r", 7, &pr).unwrap();
         assert_eq!((v.branch.as_str(), v.head.as_str(), v.base.as_str()), ("fix/it", A, "main"));
         assert!(v.draft && v.same_repo && !v.merged);

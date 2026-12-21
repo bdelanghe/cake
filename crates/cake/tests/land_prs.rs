@@ -47,6 +47,14 @@ if [ "$2" = graphql ] && printf '%s' "$body" | grep -q createCommitOnBranch; the
 fi
 if [ "$2" = graphql ]; then
   n=$(printf '%s' "$body" | sed -n 's/.*"id":"PR_\([0-9]*\)".*/\1/p')
+  # the auto-merge belt: recorded in `disarmed`; a pull request with `disarm-refused` stays armed
+  if printf '%s' "$body" | grep -q disablePullRequestAutoMerge; then
+    echo "$n" >> "$D/disarmed"
+    [ -f "$D/pr/$n/disarm-refused" ] || rm -f "$D/pr/$n/auto_merge"
+    reply '200 OK'
+    printf '{"data":{"disablePullRequestAutoMerge":{"pullRequest":{"autoMergeRequest":null}}}}'
+    exit 0
+  fi
   echo false > "$D/pr/$n/draft"
   reply '200 OK'
   printf '{"data":{"markPullRequestReadyForReview":{"pullRequest":{"isDraft":false}}}}'
@@ -74,6 +82,8 @@ case "$method $path" in
     reply '200 OK'; cat "$D/rules.json" ;;
   'GET repos/o/r/commits/'*'/check-runs')
     if [ -f "$D/checks-403" ]; then reply '403 Forbidden'; printf '{"message":"API rate limit exceeded"}'; exit 0; fi
+    # a workflow that arms auto-merge late, while the checks run: `arm-late` becomes `auto_merge`
+    for f in "$D"/pr/*/arm-late; do [ -f "$f" ] && mv "$f" "${f%arm-late}auto_merge"; done
     reply '200 OK'; cat "$D/checks.json" ;;
   'GET repos/o/r/commits/'*)
     sha=${path##*/}
@@ -106,9 +116,10 @@ case "$method $path" in
     if [ -f "$d/head" ]; then head=$(cat "$d/head"); else head=$(git -C "$O" rev-parse -q --verify "refs/heads/$branch"); fi
     state=open; merged=false
     case "$(cat "$d/state")" in merged) state=closed; merged=true ;; closed) state=closed ;; esac
+    if [ -f "$d/auto_merge" ]; then armed='{"merge_method":"squash"}'; else armed=null; fi
     reply '200 OK'
-    printf '{"number":%s,"state":"%s","merged":%s,"merge_commit_sha":"%s","title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"},"user":{"login":"%s"}}' \
-      "$n" "$state" "$merged" "$(cat "$d/merge_commit" 2>/dev/null)" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" "$(cat "$d/author" 2>/dev/null || echo me)" ;;
+    printf '{"number":%s,"state":"%s","merged":%s,"merge_commit_sha":"%s","title":"%s","draft":%s,"node_id":"PR_%s","mergeable_state":"%s","head":{"ref":"%s","sha":"%s","repo":{"full_name":"o/r"}},"base":{"ref":"%s"},"user":{"login":"%s"},"auto_merge":%s,"labels":%s}' \
+      "$n" "$state" "$merged" "$(cat "$d/merge_commit" 2>/dev/null)" "$(cat "$d/title")" "$(cat "$d/draft")" "$n" "$(cat "$d/mergeable")" "$branch" "$head" "$(cat "$d/base")" "$(cat "$d/author" 2>/dev/null || echo me)" "$armed" "$(cat "$d/labels" 2>/dev/null || echo '[]')" ;;
   *)
     reply '404 Not Found'; printf '{"message":"Not Found"}' ;;
 esac
@@ -281,6 +292,14 @@ impl World {
         self.set(n, "base", base);
         self.set(n, "draft", if draft { "true" } else { "false" });
         self.set(n, "mergeable", "clean");
+    }
+
+    /// `cake-staging/main` on origin, level with `main`.
+    fn staging_at_main(&self) {
+        self.git(
+            &self.seed,
+            &["push", "-q", &self.origin.to_string_lossy(), "main:refs/heads/cake-staging/main"],
+        );
     }
 
     /// One thing GitHub says of a pull request (`mergeable`, or `head`: the head it still shows).
@@ -1602,4 +1621,235 @@ fn cake_runs_stop_refuses_a_dead_pid_and_another_owner() {
     )
     .unwrap();
     assert_eq!(v["state"], "running");
+}
+
+/// The pull requests the stand-in was asked to disable auto-merge on, in order.
+fn disarms(w: &World) -> Vec<String> {
+    std::fs::read_to_string(w.data.join("disarmed"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+/// The audit's events, in order.
+fn events(w: &World) -> Vec<String> {
+    std::fs::read_to_string(w.state().join("land.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap()["event"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// The index of the first and the last line of the log that contains `part`.
+fn first_last(w: &World, part: &str) -> (usize, usize) {
+    let log = w.log();
+    (
+        log.iter().position(|l| l.contains(part)).unwrap_or_else(|| panic!("{part} in {log:?}")),
+        log.iter().rposition(|l| l.contains(part)).unwrap(),
+    )
+}
+
+/// The bounded-systems auto-merge workflow arms a pull request on a push (`synchronize`), and
+/// may do so late. cake disables it right after its own push, and again just before its merge.
+#[test]
+fn an_armed_pull_request_is_disarmed_after_the_push_and_again_before_the_merge() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    w.set(7, "auto_merge", "");
+    // armed again while the checks run
+    w.set(7, "arm-late", "");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    assert_eq!(disarms(&w), ["7", "7"]);
+    let (first, last) = first_last(&w, "api graphql");
+    let (sign, _) = first_last(&w, "SIGN");
+    let (checks, _) = first_last(&w, "/check-runs");
+    let (merge, _) = first_last(&w, "pulls/7/merge");
+    assert!(sign < first && first < checks, "{:?}", w.log());
+    assert!(checks < last && last < merge, "{:?}", w.log());
+    assert_eq!(events(&w), ["signed", "pushed", "disarmed", "disarmed", "merged"]);
+}
+
+/// Still armed after cake disabled it: not merged, with the named reason, after the push or
+/// just before the merge.
+#[test]
+fn a_pull_request_whose_auto_merge_stays_armed_is_not_merged() {
+    for (setting, when) in [("auto_merge", "after the push"), ("arm-late", "just before the merge")] {
+        let w = world();
+        w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+        w.pr(7, "Shout the second line", "fix/one", "main", false);
+        w.set(7, setting, "");
+        w.set(7, "disarm-refused", "");
+        let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+        assert!(!o.status.success(), "{}", all(&o));
+        let text = out(&o);
+        assert!(
+            text.starts_with(&format!("stopped: 7 GitHub's auto-merge is still armed {when}: ")),
+            "{text}"
+        );
+        assert_eq!(disarms(&w), ["7"]);
+        assert!(!w.data.join("merge-7.json").exists());
+        assert!(!w.writes().iter().any(|l| l.contains("-X PUT")), "{:?}", w.writes());
+        assert_eq!(w.git(&w.origin, &["rev-list", "--count", "main"]), "1");
+    }
+}
+
+/// An ordinary pull request with no auto-merge lands as before: no mutation is sent.
+#[test]
+fn an_unarmed_pull_request_lands_with_no_disarm() {
+    let w = world();
+    w.branch("fix/one", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "fix/one", "main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert_eq!(w.writes(), ["api -X PUT repos/o/r/pulls/7/merge -i --input -"]);
+    assert!(disarms(&w).is_empty());
+    assert_eq!(events(&w), ["signed", "pushed", "merged"]);
+}
+
+/// A hold-exception pull request (the `hold-exception` label) on its staging base is signed and
+/// checked there, pointed at the trunk only after its last check, and disarmed after that. One
+/// on the staging base without the label is stopped at its base, as any other base is.
+#[test]
+fn a_hold_exception_pull_request_is_pointed_at_the_trunk_only_just_before_the_merge() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    w.set(7, "labels", r#"[{"name":"hold-exception"}]"#);
+    w.set(7, "arm-late", "");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("landed: 7 "), "{}", all(&o));
+    let (patch, last_patch) = first_last(&w, "-X PATCH repos/o/r/pulls/7");
+    let (_, last_check) = first_last(&w, "/check-runs");
+    let (disarm, _) = first_last(&w, "api graphql");
+    let (merge, _) = first_last(&w, "pulls/7/merge");
+    assert_eq!(patch, last_patch, "{:?}", w.log());
+    assert!(last_check < patch && patch < disarm && disarm < merge, "{:?}", w.log());
+    assert_eq!(
+        std::fs::read_to_string(w.data.join("pr/7/base")).unwrap(),
+        "main"
+    );
+
+    let w = world();
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(
+        out(&o).starts_with("stopped: 7 its base is cake-staging/main, which this run does not know"),
+        "{}",
+        all(&o)
+    );
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// F1: a hold-exception pull request whose staging base holds a commit the trunk lacks is not
+/// landed: the squash into the trunk would drop that commit. Nothing is written to GitHub.
+#[test]
+fn a_hold_exception_pull_request_on_a_staging_base_ahead_of_the_trunk_is_not_landed() {
+    let w = world();
+    w.branch("cake-staging/main", "main", &[("b.txt", "held\n")], "a commit only staging has");
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    w.set(7, "labels", r#"[{"name":"hold-exception"}]"#);
+    for args in [
+        &["--github-repo", "o/r", "--prs", "7", "--apply"][..],
+        &["--github-repo", "o/r", "--prs", "7"][..],
+    ] {
+        let o = w.land(args);
+        assert!(!o.status.success(), "{}", all(&o));
+        assert!(
+            out(&o).contains("holds commits that main does not"),
+            "{}",
+            all(&o)
+        );
+    }
+    assert_eq!(w.writes(), Vec::<String>::new());
+    assert_eq!(w.signatures(), 0);
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/7/base")).unwrap(), "cake-staging/main");
+    assert_eq!(w.git(&w.origin, &["rev-list", "--count", "main"]), "1");
+}
+
+/// F2: once land has pointed the pull request at the trunk, any stop puts it back on its staging
+/// base, with auto-merge off, and says so in the log and the audit.
+#[test]
+fn a_hold_exception_pull_request_that_stops_after_the_retarget_goes_back_to_its_staging_base() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    w.set(7, "labels", r#"[{"name":"hold-exception"}]"#);
+    // armed late, and the disarm is refused: the stop comes after the retarget
+    w.set(7, "arm-late", "");
+    w.set(7, "disarm-refused", "");
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 GitHub's auto-merge is still armed"), "{}", all(&o));
+    assert!(!w.data.join("merge-7.json").exists());
+    assert!(!w.writes().iter().any(|l| l.contains("-X PUT")), "{:?}", w.writes());
+    assert_eq!(w.git(&w.origin, &["rev-list", "--count", "main"]), "1");
+    // pointed at the trunk, then back
+    let patches = w.log().iter().filter(|l| l.contains("-X PATCH repos/o/r/pulls/7")).count();
+    assert_eq!(patches, 2, "{:?}", w.log());
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/7/base")).unwrap(), "cake-staging/main");
+    assert!(events(&w).contains(&"restaged".to_string()), "{:?}", events(&w));
+    // disarmed before the merge attempt, and again around the restore
+    assert!(disarms(&w).len() >= 3, "{:?}", disarms(&w));
+}
+
+/// F13 (d): the label does not widen where a pull request may be based: a labelled one on any
+/// other base is stopped, with nothing written.
+#[test]
+fn a_hold_exception_label_on_another_base_is_stopped() {
+    let w = world();
+    w.branch("release", "main", &[("c.txt", "r\n")], "release");
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "release", false);
+    w.set(7, "labels", r#"[{"name":"hold-exception"}]"#);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 its base is release"), "{}", all(&o));
+    assert_eq!(w.writes(), Vec::<String>::new());
+}
+
+/// F13 (e): a hold-exception pull request stacked on another one (its branch contains the other's
+/// head) is not landed through the staging exemption: the exemption is for a pull request built
+/// on the trunk alone. The first lands; the stacked one is stopped, and nothing more is written.
+#[test]
+fn a_hold_exception_pull_request_stacked_on_another_is_stopped() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/one", "main", &[("one.txt", "1\n")], "add one");
+    w.branch("hold/two", "hold/one", &[("two.txt", "2\n")], "add two");
+    w.pr(7, "Add one", "hold/one", "cake-staging/main", false);
+    w.pr(8, "Add two", "hold/two", "cake-staging/main", false);
+    for n in [7, 8] {
+        w.set(n, "labels", r#"[{"name":"hold-exception"}]"#);
+    }
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7,8", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).contains("stopped: 8 its base is cake-staging/main"), "{}", all(&o));
+    assert_eq!(w.git(&w.origin, &["ls-tree", "--name-only", "main"]), "a.txt\none.txt");
+    // 8 was never pointed at the trunk
+    assert_eq!(std::fs::read_to_string(w.data.join("pr/8/base")).unwrap(), "cake-staging/main");
+    assert!(!w.data.join("merge-8.json").exists());
+}
+
+/// F13 (h): a pull request on a staging base that never got its label (the label POST failed) is
+/// stopped at its base, with nothing written.
+#[test]
+fn a_pull_request_on_a_staging_base_without_the_label_is_stopped() {
+    let w = world();
+    w.staging_at_main();
+    w.branch("hold/fix", "main", &[("a.txt", "one\nTWO\nthree\n")], "shout two");
+    w.pr(7, "Shout the second line", "hold/fix", "cake-staging/main", false);
+    let o = w.land(&["--github-repo", "o/r", "--prs", "7", "--apply"]);
+    assert!(!o.status.success(), "{}", all(&o));
+    assert!(out(&o).starts_with("stopped: 7 its base is cake-staging/main"), "{}", all(&o));
+    assert_eq!(w.writes(), Vec::<String>::new());
 }
