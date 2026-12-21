@@ -29,9 +29,14 @@ signers = ["bobby"]
 #   - the acting account is bdelanghe, by the hub's token; GitHub records every write as his;
 #   - on behalf of any process of the hub's own uid on its host (the socket checks the peer uid),
 #     or any process that holds the hub's key file (TCP, loopback only; the file is 0600, so the
-#     same uid), and any cake verb run by that uid. Every agent seat on that host is one of them.
-# Not covered: the hub sends POST /graphql as before, so a GraphQL mutation (mergePullRequest,
-# updateRepository, ... by node id) can still write to bounded-systems under bdelanghe's token.
+#     same uid), and any cake verb run by that uid. Every agent seat on that host is one of them,
+#     and so is root there, which can read the 0600 key file.
+# Not covered (these still write to bounded-systems under bdelanghe's token):
+#   - POST /graphql: a GraphQL mutation (mergePullRequest, updateRepository, ...) names its
+#     target by node id, so the hub sends it as before;
+#   - /teams/<id>/repos/bounded-systems/...: a team found by number, not by its org's name;
+#   - /organizations/<id>/...: an org found by number;
+#   - /user/memberships/orgs/bounded-systems: the token's own membership in the org.
 [[rule]]
 match = "bounded-systems"
 signature = "none"

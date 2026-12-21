@@ -16,8 +16,14 @@
 //! `POST /repos/<o>/<r>/transfer` (new_owner), `.../forks` (organization) and `.../generate`
 //! (owner), for any `<o>`.
 //!
-//! Not covered: `POST /graphql`. A GraphQL mutation names its target by node id, not by owner,
-//! so this gate cannot tell a gated owner's merge from any other; it sends GraphQL as before.
+//! Not covered, sent as before:
+//! - `POST /graphql`. A GraphQL mutation names its target by node id, not by owner, so this gate
+//!   cannot tell a gated owner's merge from any other.
+//! - `/teams/<id>/repos/<owner>/...`: a team found by number, not by its org's name.
+//! - `/organizations/<id>/...`: an org found by number.
+//! - `/user/memberships/orgs/<owner>`: the token's own membership in the org.
+//!
+//! The gate keeps callers apart from no one: any process of the hub's uid (and root) may call it.
 //! Git transport (a push) never goes through the hub; cake's own verbs refuse it by the same
 //! policy.
 
