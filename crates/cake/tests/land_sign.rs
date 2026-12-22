@@ -428,7 +428,15 @@ fn typed_world(repo: &str) -> World {
     put("words.json", &words.to_string());
     put("t.toml", "agent_names = [\"orrery\"]\n");
     put("plan.toml", "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n");
-    let o = cake(&w, &["pr-words", "words.json", "--issuer", "mailto:t@example.com", "--targets", "t.toml", "--apply"]);
+    let add = ["pr-words", "words.json", "--issuer", "mailto:t@example.com", "--targets", "t.toml", "--apply"];
+    // who wrote it is said: left out or unknown, nothing is written
+    let kinds: [&[&str]; 3] = [&[], &["--issuer-type"], &["--issuer-type", "robot"]];
+    for kind in kinds {
+        let o = cake(&w, &[&add[..], kind].concat());
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--issuer-type human|ai"), "{kind:?}");
+        assert_eq!(std::fs::read_to_string(w.dir.join(".qual")).unwrap(), intent.to_string());
+    }
+    let o = cake(&w, &[&add[..], &["--issuer-type", "ai"]].concat());
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     git(&w.dir, &["add", "a.txt", ".qual", "cake"]);
     git(&w.dir, &["commit", "-qm", "wip"]);
@@ -469,6 +477,13 @@ fn the_pull_request_the_slices_commit_and_the_squash_say_the_same_checked_words(
     let text = derived(&w);
     assert_eq!(text["title"], "feat(list): shorten the list");
     assert!(text["body"].as_str().unwrap().contains("\n\n- [ ] signed\n\n"), "{text}");
+    // the dry run shows the object they are views of, canonical, and that text's hash
+    let canon = text["pull_request_canonical"].as_str().unwrap();
+    assert_eq!(canon, cake_core::words::canonical(&text["pull_request"]));
+    assert_eq!(text["pull_request_sha256"], cake_core::pins::sha256(canon));
+    let o = cake(&w, &[&SERVE[..], &["t.toml", "--dry-run"]].concat());
+    let said = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(said.contains(&format!("pull request one: sha256 {}\n{canon}\n", cake_core::pins::sha256(canon))), "{said}");
     let words = "The list ran off the page.\n\nthe list shows ten rows.";
     let o = cake(&w, &["bake", "--apply", "--plan", "plan.toml", "--wip", "wip", "--targets", "t.toml"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

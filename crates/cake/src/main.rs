@@ -121,7 +121,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
-  pr-words BODY.json --issuer URI [--issuer-type human|ai] [--targets FILE] [--apply]   check a pr-words record and show its line, title and commit message; --apply adds the line to the .qual file that has its intent (docs/derived-prs.md)
+  pr-words BODY.json --issuer URI --issuer-type human|ai [--targets FILE] [--apply]   check a pr-words record and show its line, title and commit message; who wrote it is always said, never assumed; --apply adds the line to the .qual file that has its intent (docs/derived-prs.md)
   names jsonl <file>   convert a legacy qualifier names registry to JSONL on stdout
   names compare --old <jsonl> --new <jsonl> --base <rev> --wip <rev> [--prefix pay.]
                        compare the changed lines reached by each name
@@ -3868,13 +3868,16 @@ fn main() -> Result<()> {
         Some("pr-words") => {
             // a words record for an intent that is recorded: the only change is one line in a .qual file
             let (from, issuer) = (args.get(1).cloned().unwrap_or_default(), arg(&args, "--issuer", ""));
-            if from.is_empty() || from.starts_with("--") || issuer.is_empty() || issuer.starts_with("--") {
-                bail!("usage: cake pr-words BODY.json --issuer URI [--issuer-type human|ai] [--targets FILE] [--apply]");
+            // no default: a flag left out never says a person wrote it
+            let kind = arg(&args, "--issuer-type", "");
+            let known = ["human", "ai"].contains(&kind.as_str());
+            if from.is_empty() || from.starts_with("--") || issuer.is_empty() || issuer.starts_with("--") || !known {
+                bail!("usage: cake pr-words BODY.json --issuer URI --issuer-type human|ai [--targets FILE] [--apply]");
             }
             let body = std::fs::read_to_string(&from).with_context(|| format!("read {from}"))?;
             let body: serde_json::Value = serde_json::from_str(&body).with_context(|| from.clone())?;
             let quals = cake_core::words::on_disk(&repo)?;
-            let (kind, at) = (arg(&args, "--issuer-type", "human"), cake_gh::shop::iso_second(ts));
+            let at = cake_gh::shop::iso_second(ts);
             let (file, line, text) = cake_core::words::write(&quals, &issuer, &kind, &at, &body).map_err(anyhow::Error::msg)?;
             if text.names_an_agent(&agent_names(&args).map_err(anyhow::Error::msg)?) {
                 bail!("its words name an agent; nothing was written");
@@ -4355,6 +4358,9 @@ fn main() -> Result<()> {
                     let mut b = json!({"slice": w.slice, "title": w.title, "body": w.body, "pins": w.pins});
                     if words {
                         b["pull_request"] = json!(w.object);
+                        let (canon, sum) = w.object.as_ref().map(cake_core::words::sealed).unzip();
+                        b["pull_request_canonical"] = json!(canon);
+                        b["pull_request_sha256"] = json!(sum);
                         b["held"] = json!(w.held);
                     }
                     b
@@ -4510,6 +4516,14 @@ fn main() -> Result<()> {
                             b["title"].as_str().unwrap_or(""),
                             b["body"].as_str().unwrap_or("")
                         );
+                    }
+                }
+                // typed words: the object each title and body is a view of, and its hash
+                for b in &bodies {
+                    if let (Some(canon), Some(sum)) =
+                        (b["pull_request_canonical"].as_str(), b["pull_request_sha256"].as_str())
+                    {
+                        println!("pull request {}: sha256 {sum}\n{canon}", b["slice"].as_str().unwrap_or(""));
                     }
                 }
                 for b in &branches {

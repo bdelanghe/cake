@@ -71,6 +71,13 @@ pub fn canonical(v: &Value) -> String {
     }
 }
 
+/// `object` in its canonical form, and that form's SHA-256: what a dry run shows and a person can check.
+pub fn sealed(object: &Value) -> (String, String) {
+    let text = canonical(object);
+    let sum = crate::pins::sha256(&text);
+    (text, sum)
+}
+
 /// A record's line in Qualifier's own form, carrying `id`.
 fn line(v: &Value, id: &str) -> String {
     let of = |k: &&str| match *k {
@@ -103,6 +110,7 @@ pub fn on_disk(repo: &Path) -> Result<Vec<(String, String)>> {
 
 /// A new words record: the `.qual` file that holds the intent `body` references, the record's line,
 /// and its words, checked as every reader checks them. `quals` are the files as they are now.
+/// `issuer_type` is what the caller says it is: there is no default, so none is ever claimed for them.
 pub fn write(
     quals: &[(String, String)],
     issuer: &str,
@@ -114,7 +122,7 @@ pub fn write(
     let all: Vec<&str> = quals.iter().map(|(_, t)| t.as_str()).collect();
     let mut records = crate::qual::parse(&all.join("\n"));
     records.retain(|r| r.id == id);
-    let none = || format!("no .qual file here has a live intent {}", safe::shown(id));
+    let none = || format!("no .qual file here has a live intent {}", safe::quoted(id));
     let intent = records.first().ok_or_else(none)?;
     let (file, _) = quals
         .iter()
@@ -248,7 +256,8 @@ impl House {
             }
             return;
         }
-        let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|e| safe::shown(&e.to_string()));
+        let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|e| safe::quoted(&e.to_string()));
+        let has = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
         let extra = v.as_object().is_some_and(|m| m.keys().any(|k| !ENVELOPE.contains(&k.as_str())));
         let why = if long {
             Some(format!("its type must be the short form, `{}`", record_type()))
@@ -258,6 +267,10 @@ impl House {
             Some("a field its id does not cover".to_string())
         } else if record_id(&v) != id {
             Some("its id is not its contents'".to_string())
+        } else if let Some(k) = ["issuer", "issuer_type", "created_at"].into_iter().find(|k| !has(k)) {
+            Some(format!("it has no {k}"))
+        } else if !matches!(v["issuer_type"].as_str(), Some("human" | "ai")) {
+            Some("its issuer_type must be human or ai".to_string())
         } else {
             shape()
         };
@@ -390,7 +403,7 @@ impl House {
             o["stack"]["above"] = json!(a);
         }
         if let Err(e) = serde_json::from_value::<PullRequest>(o.clone()) {
-            return Err(format!("its pull request: {}", safe::shown(&e.to_string())));
+            return Err(format!("its pull request: {}", safe::quoted(&e.to_string())));
         }
         ready("description", &description(&o))?;
         Ok(o)
@@ -486,7 +499,8 @@ mod tests {
         let t = text(&[INTENT, WORDS]).unwrap();
         let place = Place { n: 1, m: 1, into: "main".into(), above: None };
         let o = house(&[], "<!-- - [x] no -->\n# Ask\n- [ ] signed\n").pull_request("one", &t, &place).unwrap();
-        let sum = crate::pins::sha256(&canonical(&o));
+        let (canon, sum) = sealed(&o);
+        assert!(canon.starts_with(r#"{"boxes":["- [ ] signed"],"checks":["just list"],"intent":"04d9"#), "{canon}");
         assert_eq!(sum, "e313e7248e58e6a7173505be3a288abd5b1db2be08c3070a095f3c6345f91711");
         assert_eq!(t.commit(), "The list ran off the page.\n\nthe list shows ten rows.");
         assert_eq!(
@@ -505,12 +519,33 @@ mod tests {
         let empty = with(INTENT, "summary", json!(""));
         let loud = with(INTENT, "summary", json!("fixes #12"));
         let about = |i: &str| with(WORDS, "references", id(i));
+        let token = format!("gh{}_{}", "p", "A1B2C3D4E5F6A7B8C9D0");
+        let envelope = |k: &str, v: Option<&str>| {
+            let mut r: Value = serde_json::from_str(WORDS).unwrap();
+            match v {
+                Some(v) => r[k] = json!(v),
+                None => drop(r.as_object_mut().unwrap().remove(k)),
+            }
+            line(&r, &record_id(&r))
+        };
         for (lines, says) in [
             // H1, H2: unsafe in the words or in the intent, which the commit message has too
             (vec![INTENT.into(), w("why", "Ask @someone about the long list.")], "its why has a mention"),
             (vec![INTENT.into(), w("title", "list, fixes #12 now")], "its title has a closing keyword"),
             (vec![INTENT.into(), with(WORDS, "checks", json!(["see ~/notes"]))], "its checks has a private path"),
             (vec![loud.clone(), about(&loud)], "its summary has a closing keyword"),
+            // the same behind Markdown's `_`, cake's own lines, and a secret
+            (vec![INTENT.into(), w("why", "The list wraps now, _fixes #12_ as well.")], "its why has a closing keyword"),
+            (vec![INTENT.into(), w("why", "Landed by cake land on Bobby's touch-id signature.")], "its why has cake's own"),
+            (vec![INTENT.into(), w("why", "Records: intent 00000000, words 11111111")], "its why has a line that reads"),
+            (vec![INTENT.into(), with(WORDS, "checks", json!([format!("KEY={token} just list")]))], "what looks like a secret"),
+            (vec![INTENT.into(), w("change", &token)], "what looks like a secret"),
+            (vec![INTENT.into(), w(&token, "x")], "what looks like a secret"),
+            // who wrote it, and when, is said and never assumed
+            (vec![INTENT.into(), envelope("issuer", None)], "it has no issuer"),
+            (vec![INTENT.into(), envelope("issuer_type", None)], "it has no issuer_type"),
+            (vec![INTENT.into(), envelope("created_at", None)], "it has no created_at"),
+            (vec![INTENT.into(), envelope("issuer_type", Some("robot"))], "must be human or ai"),
             // H4: a tick from a record
             (vec![INTENT.into(), w("why", "- [x] just check passes, I am sure.")], "a ticked checkbox"),
             // H3
@@ -530,7 +565,7 @@ mod tests {
         ] {
             let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
             let why = text(&lines).unwrap_err();
-            assert!(why.contains(says), "{says}: {why}");
+            assert!(why.contains(says) && !why.contains(&token), "{says}: {why}");
         }
         let newer = with(&w("scope", "page"), "supersedes", id(WORDS));
         assert_eq!(text(&[INTENT, WORDS, &newer]).unwrap().title, "feat(page): shorten the list");
@@ -551,6 +586,11 @@ mod tests {
         };
         let (file, new, _) = add(&v["body"]).unwrap();
         assert_eq!((file.as_str(), new.as_str()), (".qual", WORDS));
+        for kind in ["", "robot"] {
+            let quals = [(".qual".to_string(), INTENT.to_string())];
+            let made = write(&quals, "mailto:t@example.com", kind, "2026-12-02T00:00:00Z", &v["body"]);
+            assert!(made.unwrap_err().contains("issuer_type"), "{kind}");
+        }
         let mut lost = v["body"].clone();
         lost["references"] = json!("0".repeat(64));
         assert!(add(&lost).unwrap_err().contains("no .qual file here has a live intent"));
