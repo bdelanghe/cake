@@ -502,6 +502,7 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     std::fs::write(w.dir.join("named.toml"), "agent_names = [\"page\"]\n").unwrap();
     refused(land_signing_with(&w, "o/r", &[], &["--wip", "wip", "--targets", "named.toml"]), "its words name an agent");
     refused(cake(&w, &["bake", "--apply", "--plan", "plan.toml", "--wip", "wip", "--targets", "named.toml"]), "no branch was written");
+    refused(cake(&w, &["plate", "one", "--plan", "plan.toml", "--wip", "wip", "--targets", "named.toml"]), "not plated");
     says(&w, "feat(list): shorten the list", &body.replace("ran off", "fell off"));
     refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh", "--update"]].concat()), "then send with --expect-plan");
     refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
