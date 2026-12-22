@@ -64,7 +64,7 @@ fn world_at(full_name: &str) -> World {
              *'-X PUT'*merge-async*) cp '{d}/body' '{d}/merge-body.json'; [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
              *merge-async/u1*) ok; if [ -f '{d}/stays-pending' ]; then printf '{{\"status\":\"pending\"}}'; else printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}'; fi ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
-             *contents/cake/live/pr-text.toml*) if [ -f '{d}/asks' ]; then cat '{d}/asks'; else printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'; fi ;;\n\
+             *contents/cake/pr-text.toml*) if [ -f '{d}/asks' ]; then cat '{d}/asks'; else printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'; fi ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
              *'pulls?head='*) ok; cat '{d}/pulls.json' ;;\n\
@@ -401,8 +401,8 @@ fn git(d: &Path, args: &[&str]) -> String {
     String::from_utf8(o.stdout).unwrap()
 }
 
-/// [`world`] whose repository asks for typed words (`cake_core::words`), with an intent, its words and a
-/// template box; its pull request says what cake derives.
+/// [`world`] whose wip asks for typed words (`cake_core::words`) and whose main does not yet, with an
+/// intent, its words and a template box; its pull request says what cake derives.
 fn typed_world(repo: &str) -> World {
     use serde_json::json;
     let w = world_at(repo);
@@ -419,7 +419,7 @@ fn typed_world(repo: &str) -> World {
     git(&w.dir, &["commit", "-qm", "base"]);
     git(&w.dir, &["checkout", "-qb", "wip"]);
     put("a.txt", "two\n");
-    put("cake/live/pr-text.toml", "record = \"pr-words/v1\"\n");
+    put("cake/pr-text.toml", "record = \"pr-words/v1\"\n");
     let mut intent = json!({"metabox": "1", "type": "annotation", "subject": "a.txt", "issuer": "mailto:t@example.com",
         "created_at": "2026-12-02T00:00:00Z", "body": {"kind": "intent", "summary": "the list shows ten rows"}});
     intent["id"] = json!(cake_core::words::record_id(&intent));
@@ -428,7 +428,7 @@ fn typed_world(repo: &str) -> World {
         "why": "The list ran off the page.", "references": intent["id"]});
     put("words.json", &words.to_string());
     put("t.toml", "agent_names = [\"orrery\"]\n");
-    put("plan.toml", "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n");
+    put("plan.toml", "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/pr-text.toml']\n");
     let add = ["pr-words", "words.json", "--issuer", "mailto:t@example.com", "--targets", "t.toml", "--apply"];
     // who wrote it is said: left out or unknown, nothing is written
     let kinds: [&[&str]; 3] = [&[], &["--issuer-type"], &["--issuer-type", "robot"]];
@@ -515,10 +515,6 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     // the stand-in GitHub has no labels
     refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh"]].concat()), "has no `cake` label");
     refused(land_signing_with(&w, "o/r", &[], &["--wip", "main"]), "derived from typed words");
-    // a wip that is here and cannot be read is no "no": a branch whose commit is gone
-    std::fs::write(w.dir.join(".git/refs/heads/gone"), format!("{}\n", "1".repeat(40))).unwrap();
-    refused(land_signing_with(&w, "o/r", &[], &["--wip", "gone"]), "git ls-tree");
-    assert!(!std::fs::read_to_string(&w.log).unwrap_or_default().contains("contents/"), "GitHub was asked");
     std::fs::write(w.dir.join("none.toml"), "").unwrap();
     refused(land_signing_with(&w, "o/r", &[], &["--wip", "wip", "--targets", "none.toml"]), "no agent names");
     std::fs::write(w.dir.join("named.toml"), "agent_names = [\"page\"]\n").unwrap();
@@ -528,21 +524,116 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     says(&w, "feat(list): shorten the list", &body.replace("ran off", "fell off"));
     refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh", "--update"]].concat()), "then send with --expect-plan");
     refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
+    let stack = body.lines().find(|l| l.starts_with("Stack: ")).unwrap();
+    says(&w, "feat(list): shorten the list", &body.replace(stack, "Stack: closes #12"));
+    refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
+    // an app's footer is not compared, and may not close an issue
+    let footer = |text: &str| format!("{body}\n<!-- app:footer -->\n{text}\n<!-- /app:footer -->");
+    says(&w, "feat(list): shorten the list", &footer("Closes #4321"));
+    let o = land_signing_with(&w, "o/r", &[], &TYPED);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("4321"), "the refusal prints the text");
+    refused(o, "app footer has a closing keyword before an issue number");
+    // any other footer lands, and so does a stack that moved since cake sent the line
+    says(&w, "feat(list): shorten the list", &footer("Preview of #4321").replace(stack, "Stack: on #9, under #12."));
+    let o = land_signing_with(&w, "o/r", &[], &TYPED);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
-/// Where there is no wip to read, GitHub says whether the repository asks for typed words. Only a plain
-/// no lands.
+/// The pull request's description with no line that shows it is derived from typed words.
+fn unmarked(w: &World) {
+    let body = derived(w)["body"].as_str().unwrap().to_string();
+    let rest: Vec<&str> = body.lines().filter(|l| !l.starts_with(cake_core::words::RECORDS)).collect();
+    assert_ne!(rest.len(), body.lines().count());
+    says(w, "feat(list): shorten the list", &rest.join("\n"));
+}
+
+/// Where neither the wip nor its base shows here that typed words are asked for, for whatever reason,
+/// the trunk on GitHub is asked.
 #[test]
-fn with_no_wip_here_a_landing_asks_github_for_typed_words() {
+fn a_landing_that_does_not_find_the_file_here_asks_the_trunk() {
+    let w = typed_world("o/r");
+    unmarked(&w);
+    git(&w.dir, &["checkout", "-q", "main"]);
+    let refs = w.dir.join(".git/refs/heads");
+    std::fs::write(refs.join("gone"), format!("{}\n", "1".repeat(40))).unwrap();
+    std::fs::write(refs.join("garbage"), "not a commit\n").unwrap();
+    std::fs::create_dir(w.dir.join("broken")).unwrap();
+    std::fs::write(w.dir.join("broken/.git"), "gitdir: /nowhere\n").unwrap();
+    std::fs::write(w.dir.join("asks"), "HTTP/2.0 200 OK\n\n{\"type\":\"file\"}").unwrap();
+    let absent = "2".repeat(40);
+    let cases: [&[&str]; 7] = [
+        // the checkout is main, which is older than the file
+        &[],
+        &["--wip", "main"],
+        &["--wip", "nowhere"],
+        &["--wip", "gone"],
+        &["--wip", "garbage"],
+        &["--wip", &absent],
+        &["--repo", "broken", "--wip", "wip"],
+    ];
+    for more in cases {
+        let _ = std::fs::remove_file(&w.log);
+        let o = land_signing_with(&w, "o/r", &[], more);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && err.contains("fetch, stand the wip and land from it"), "{more:?}: {err}");
+        assert_eq!(err.contains("cannot be read"), !more.is_empty() && more != ["--wip", "main"], "{more:?}: {err}");
+        let log = std::fs::read_to_string(&w.log).unwrap();
+        assert!(log.contains("contents/cake/pr-text.toml?ref=main") && !log.contains("-X P"), "{more:?}: {log}");
+    }
+    // a repository that does not ask lands as before, whatever is wrong with the wip here
+    std::fs::remove_file(w.dir.join("asks")).unwrap();
+    let o = land_signing_with(&w, "o/r", &[], &["--wip", "nowhere"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(merges(&w), 1);
+}
+
+/// Main has the file, so a checkout of main is typed too; it does not have the slice.
+#[test]
+fn a_typed_landing_needs_a_wip_that_has_the_slice() {
+    let w = typed_world("o/r");
+    let config = std::fs::read_to_string(w.dir.join("cake/pr-text.toml")).unwrap();
+    git(&w.dir, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(w.dir.join("cake")).unwrap();
+    std::fs::write(w.dir.join("cake/pr-text.toml"), config).unwrap();
+    git(&w.dir, &["add", "cake"]);
+    git(&w.dir, &["commit", "-qm", "ask for typed words"]);
+    let o = land_signing_with(&w, "o/r", &[], &["--wip", "main", "--targets", "t.toml"]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success() && err.contains("this wip does not have slice one; land it from its wip"), "{err}");
+    let log = std::fs::read_to_string(&w.log).unwrap();
+    assert!(!log.contains("-X P") && !log.contains("contents/"), "{log}");
+    // a wip that deletes the file is held to the words until that lands
+    git(&w.dir, &["checkout", "-q", "wip"]);
+    git(&w.dir, &["merge", "-q", "--no-edit", "main"]);
+    git(&w.dir, &["rm", "-q", "cake/pr-text.toml"]);
+    git(&w.dir, &["commit", "-qm", "wip: stop asking"]);
+    let body = derived(&w)["body"].as_str().unwrap().to_string();
+    says(&w, "feat(list): shorten the list", &body.replace("ran off", "fell off"));
+    let o = land_signing_with(&w, "o/r", &[], &TYPED);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success() && err.contains("is not what its records say"), "{err}");
+    assert_eq!(merges(&w), 0);
+}
+
+#[test]
+fn an_empty_wip_is_refused_before_anything_is_asked() {
+    let w = typed_world("o/r");
+    let o = land_signing_with(&w, "o/r", &[], &["--wip", ""]);
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success() && err.contains("--wip is given without a value"), "{err}");
+    assert!(!w.log.exists());
+}
+
+/// Only a plain no from GitHub lands a pull request with no typed words.
+#[test]
+fn github_saying_nothing_on_typed_words_is_not_a_no() {
     let w = world_at("o/r");
     let o = land(&w, "o/r");
-    let err = String::from_utf8_lossy(&o.stderr).to_string();
-    assert!(o.status.success() && err.contains("GitHub has no cake/live/pr-text.toml at its default branch"), "{err}");
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(merges(&w), 1);
-    assert!(std::fs::read_to_string(&w.log).unwrap().contains("contents/cake/live/pr-text.toml?ref=HEAD"));
+    assert!(std::fs::read_to_string(&w.log).unwrap().contains("contents/cake/pr-text.toml?ref=main"));
     for (answer, says) in [
-        ("HTTP/2.0 200 OK\n\n{\"type\":\"file\"}", "o/r asks for typed words"),
-        ("HTTP/2.0 404 Not Found\n\n{\"message\":\"No commit found for the ref x\"}", "is not known"),
+        ("HTTP/2.0 404 Not Found\n\n{\"message\":\"No commit found for the ref main\"}", "No commit found"),
         ("HTTP/2.0 403 Forbidden\n\n{\"message\":\"no\"}", "-> 403"),
         ("HTTP/2.0 500 Internal Server Error\n\n{\"message\":\"no\"}", "-> 500"),
     ] {
@@ -551,8 +642,8 @@ fn with_no_wip_here_a_landing_asks_github_for_typed_words() {
         let o = land_signing_with(&w, "o/r", &[], &["--wip", "wip/x"]);
         let err = String::from_utf8_lossy(&o.stderr).to_string();
         assert!(!o.status.success() && err.contains(says), "{says}: {err}");
+        assert!(err.contains("GitHub gave no answer") && err.contains("try again"), "{says}: {err}");
         assert_eq!(merges(&w), 0, "{says}");
-        assert!(std::fs::read_to_string(&w.log).unwrap().contains("pr-text.toml?ref=wip%2Fx"), "{says}");
     }
 }
 

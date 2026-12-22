@@ -571,8 +571,8 @@ fn a_ready_pr_whose_derived_title_and_body_changed_is_patched_in_the_same_order(
     assert!(!fields.contains(&"draft"), "{fields:?}");
 }
 
-/// Typed words (`cake_core::words`): a person's ticks and the stack line's numbers are no
-/// difference; any other edit is one, and is named.
+/// Typed words (`cake_core::words`): a person's ticks and which pull requests the stack line names are
+/// no difference; any other edit is one, and is named.
 #[test]
 fn a_tick_is_kept_and_an_edit_is_seen() {
     let mut f = Fake::default();
@@ -588,7 +588,24 @@ fn a_tick_is_kept_and_an_edit_is_seen() {
         u.requests.iter().filter(|r| r.method == "PATCH" && !r.body["body"].is_null()).count()
     };
     assert_eq!((cake_gh::hand_edits(&ws.list[0], &open[0]), texts(&ws, &open)), (vec![], 0));
-    open[0].body = open[0].body.replace("missing", "gone");
+    let sent = open[0].body.clone();
+    for (line, edited) in [
+        ("Stack: on #12.", false),
+        ("Stack: on #12, under #14.", false),
+        ("Stack: on `stack/1-a`, under `stack/3-c`.", false),
+        ("Stack: closes #12", true),
+        ("Stack: on #12. Closes #13.", true),
+        ("Stack: on #12, under #14, closes #15.", true),
+        ("Stack: on `main and closes #12`.", true),
+        ("Stack: on #, under #14.", true),
+        ("Stack: on #12", true),
+        ("Stack: ", true),
+    ] {
+        open[0].body = sent.replace("Stack: on `main`.", line);
+        let want: &[&str] = if edited { &["description"] } else { &[] };
+        assert_eq!(cake_gh::hand_edits(&ws.list[0], &open[0]), want, "{line}");
+    }
+    open[0].body = sent.replace("missing", "gone");
     assert_eq!((cake_gh::hand_edits(&ws.list[0], &open[0]), texts(&ws, &open)), (vec!["description"], 1));
     open[0].title = "my words".into();
     assert_eq!(cake_gh::hand_edits(&ws.list[0], &open[0]), ["title", "description"]);
