@@ -954,6 +954,34 @@ fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Va
     Ok(v)
 }
 
+/// Stop unless GitHub says that `gh_repo` does not ask for typed words at `wip`, which is not here to
+/// read. What GitHub does not answer is not a no.
+fn untyped_on_github(client: &cake_gh::client::Client, gh_repo: &str, wip: &str) -> Result<()> {
+    let config = cake_core::words::CONFIG;
+    let path = format!("/repos/{gh_repo}/contents/{config}?ref={}", cake_gh::read::enc(wip));
+    let (st, v) = client.send_fresh(
+        &cake_gh::Request {
+            method: "GET".into(),
+            path: path.clone(),
+            body: serde_json::Value::Null,
+            slice: None,
+        },
+    )?;
+    // GitHub reads HEAD as the default branch
+    let at = if wip == "HEAD" { "its default branch" } else { wip };
+    match st {
+        404 if v["message"].as_str().is_some_and(|m| m.starts_with("No commit found")) => bail!(
+            "{wip} is not here and not on GitHub, so whether {gh_repo} asks for typed words is not known: name its wip with --wip; nothing was sent"
+        ),
+        404 => eprintln!("no {wip} here to read; GitHub has no {config} at {at}, so this landing has no typed words"),
+        200..=299 => bail!(
+            "{gh_repo} asks for typed words ({config} at {at} on GitHub), and there is no {wip} here to read: land it from its wip; nothing was sent"
+        ),
+        _ => bail!("GET {path} -> {st}: {v}; nothing was sent"),
+    }
+    Ok(())
+}
+
 /// Ask the people a slice names only while its open PR's checks pass right now: for each want whose
 /// PR is open, ready and has green checks on its head (the branch's required checks included), stop
 /// holding its people back. A want with no such PR, or a read with no client (recorded replies),
@@ -2850,9 +2878,10 @@ fn main() -> Result<()> {
                 );
             }
             // typed words: the squash says what the records say, so they are read and checked here.
-            // A landing may run where there is no wip to read: a pull request with typed words does
-            // not land there (below)
-            let typed = cake_core::words::opted(&repo, &wip).unwrap_or(false);
+            // A wip that is here and cannot be read stops the landing. One that is not here is asked
+            // about on GitHub (below), where typed words do not land without it
+            let asked = cake_core::words::opted_here(&repo, &wip)?;
+            let typed = asked == Some(true);
             let ws = if typed {
                 let base = base_of(&cut);
                 let iced = lock::ice(&repo, &base, &wip, &plan_text()?, &cut).map_err(|why| {
@@ -2869,6 +2898,9 @@ fn main() -> Result<()> {
             else {
                 bail!("cake land reads GitHub through --github");
             };
+            if asked.is_none() {
+                untyped_on_github(&client, &gh_repo, &wip)?;
+            }
             let pins = pins_now(&args)?;
             let trunk = cut.trunk().to_string();
             let get = |path: String| -> Result<serde_json::Value> {
@@ -4523,7 +4555,10 @@ fn main() -> Result<()> {
                     if let (Some(canon), Some(sum)) =
                         (b["pull_request_canonical"].as_str(), b["pull_request_sha256"].as_str())
                     {
-                        println!("pull request {}: sha256 {sum}\n{canon}", b["slice"].as_str().unwrap_or(""));
+                        println!(
+                            "pull request {}: sha256 {sum} of the next line, not of what GitHub is sent; approve with the plan sha256 (plan_sha256 with --json)\n{canon}",
+                            b["slice"].as_str().unwrap_or("")
+                        );
                     }
                 }
                 for b in &branches {

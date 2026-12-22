@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -49,6 +49,28 @@ const ENVELOPE: [&str; 8] =
 pub fn opted(repo: &Path, wip: &str) -> Result<bool> {
     let there = git(repo, &["ls-tree", "--full-tree", "--name-only", wip, "--", CONFIG], &[], None)?;
     Ok(!there.trim().is_empty())
+}
+
+/// [`opted`], or `None` when `wip` is not here: no such ref or commit, or no repository. One that is here
+/// and cannot be read is an error.
+pub fn opted_here(repo: &Path, wip: &str) -> Result<Option<bool>> {
+    // git takes any full id for one that resolves, so an id is looked up as a commit
+    let id = wip.len() >= 40 && wip.bytes().all(|b| b.is_ascii_hexdigit());
+    let name = if id { format!("{wip}^{{commit}}") } else { wip.to_string() };
+    let o = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", &name])
+        .env("LC_ALL", "C")
+        .output()
+        .context("run git")?;
+    let said = String::from_utf8_lossy(&o.stderr);
+    match o.status.code() {
+        Some(0) => opted(repo, wip).map(Some),
+        Some(1) => Ok(None),
+        Some(128) if said.contains("not a git repository") => Ok(None),
+        _ => bail!("git cannot say whether {wip} is here: {}", said.trim()),
+    }
 }
 
 /// The type of a words record.
@@ -122,7 +144,10 @@ pub fn write(
     let all: Vec<&str> = quals.iter().map(|(_, t)| t.as_str()).collect();
     let mut records = crate::qual::parse(&all.join("\n"));
     records.retain(|r| r.id == id);
-    let none = || format!("no .qual file here has a live intent {}", safe::quoted(id));
+    let none = || match id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        true => format!("no .qual file here has a live intent {id}"),
+        false => "its references is not an intent's id (64 hex characters)".to_string(),
+    };
     let intent = records.first().ok_or_else(none)?;
     let (file, _) = quals
         .iter()
@@ -135,6 +160,59 @@ pub fn write(
     let slice = crate::qual::purpose_slug(&intent.summary);
     let text = house.text(&slice, &[intent.file.clone()], &records)?;
     Ok((file.clone(), new, text))
+}
+
+const WORDS_SCHEMA: &str = include_str!("../schema/pr-words-v1.json");
+const OBJECT_SCHEMA: &str = include_str!("../schema/pull-request-v1.json");
+
+/// Which field of `v` breaks which rule of `schema`, said in the schema's own words: a field it does not
+/// have is not named, and no value is shown. Asked only once the schema's type has refused `v`.
+fn misfit(schema: &str, v: &Value) -> String {
+    let schema: Value = serde_json::from_str(schema).expect("cake was built with this schema");
+    let (Some(fields), Some(v)) = (schema["properties"].as_object(), v.as_object()) else {
+        return "it is not an object".into();
+    };
+    if v.keys().any(|k| !fields.contains_key(k)) {
+        return "it has a field its schema does not".into();
+    }
+    let mut needs = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    if let Some(k) = needs.find(|k| !v.contains_key(*k)) {
+        return format!("it has no {k}");
+    }
+    fields
+        .iter()
+        .find_map(|(k, rule)| Some(format!("its {k} breaks its schema's {}", broken(rule, v.get(k)?)?)))
+        .unwrap_or_else(|| "it does not fit its schema".into())
+}
+
+/// The first of a field's rules that `x` breaks.
+fn broken(rule: &Value, x: &Value) -> Option<String> {
+    let kind = rule["type"].as_str().unwrap_or("");
+    let is = match kind {
+        "array" => x.is_array(),
+        "object" => x.is_object(),
+        _ => x.is_string(),
+    };
+    if !is {
+        return Some(format!("type ({kind})"));
+    }
+    if let Some(items) = x.as_array() {
+        return items.iter().find_map(|x| broken(&rule["items"], x));
+    }
+    let s = x.as_str()?;
+    let long = s.chars().count() as u64;
+    if rule["enum"].as_array().is_some_and(|e| !e.contains(x)) {
+        return Some(format!("enum {}", rule["enum"]));
+    }
+    if let Some(n) = rule["minLength"].as_u64().filter(|n| long < *n) {
+        return Some(format!("minLength ({n})"));
+    }
+    if let Some(n) = rule["maxLength"].as_u64().filter(|n| long > *n) {
+        return Some(format!("maxLength ({n})"));
+    }
+    let p = rule["pattern"].as_str()?;
+    let fits = regress::Regex::new(p).is_ok_and(|r| r.find(s).is_some());
+    (!fits).then(|| format!("pattern ({p})"))
 }
 
 /// The first eight characters of an id.
@@ -256,7 +334,7 @@ impl House {
             }
             return;
         }
-        let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|e| safe::quoted(&e.to_string()));
+        let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|_| misfit(WORDS_SCHEMA, body));
         let has = |k: &str| v[k].as_str().is_some_and(|s| !s.trim().is_empty());
         let extra = v.as_object().is_some_and(|m| m.keys().any(|k| !ENVELOPE.contains(&k.as_str())));
         let why = if long {
@@ -402,8 +480,8 @@ impl House {
         if let Some(a) = &place.above {
             o["stack"]["above"] = json!(a);
         }
-        if let Err(e) = serde_json::from_value::<PullRequest>(o.clone()) {
-            return Err(format!("its pull request: {}", safe::quoted(&e.to_string())));
+        if serde_json::from_value::<PullRequest>(o.clone()).is_err() {
+            return Err(format!("its pull request: {}", misfit(OBJECT_SCHEMA, &o)));
         }
         ready("description", &description(&o))?;
         Ok(o)
@@ -491,8 +569,8 @@ mod tests {
             assert_eq!(line(&v, &record_id(&v)), l);
         }
         for (file, name) in [
-            (include_str!("../schema/pr-words-v1.json"), "pr-words/v1"),
-            (include_str!("../schema/pull-request-v1.json"), "pull-request/v1"),
+            (WORDS_SCHEMA, "pr-words/v1"),
+            (OBJECT_SCHEMA, "pull-request/v1"),
         ] {
             assert_eq!(serde_json::from_str::<Value>(file).unwrap()["$id"], format!("{SCHEMAS}{name}"));
         }
@@ -539,8 +617,16 @@ mod tests {
             (vec![INTENT.into(), w("why", "Landed by cake land on Bobby's touch-id signature.")], "its why has cake's own"),
             (vec![INTENT.into(), w("why", "Records: intent 00000000, words 11111111")], "its why has a line that reads"),
             (vec![INTENT.into(), with(WORDS, "checks", json!([format!("KEY={token} just list")]))], "what looks like a secret"),
-            (vec![INTENT.into(), w("change", &token)], "what looks like a secret"),
-            (vec![INTENT.into(), w(&token, "x")], "what looks like a secret"),
+            (vec![INTENT.into(), w("why", "This list was generated by Claude Code.")], "its why has a credit"),
+            // a schema's refusal names the field and the rule, never the value or a field it does not know
+            (vec![INTENT.into(), w("change", &token)], ".qual:2: its change breaks its schema's enum [\"feat\","),
+            (vec![INTENT.into(), w(&token, "x")], ".qual:2: it has a field its schema does not"),
+            (vec![INTENT.into(), w("scope", &token)], "its scope breaks its schema's pattern (^[a-z0-9]"),
+            (vec![INTENT.into(), w("title", &"list ".repeat(20))], "its title breaks its schema's maxLength (72)"),
+            (vec![INTENT.into(), w("why", "Too short.")], "its why breaks its schema's minLength (20)"),
+            (vec![INTENT.into(), w("checks", "just list")], "its checks breaks its schema's type (array)"),
+            (vec![INTENT.into(), with(WORDS, "checks", json!(["a `b`"]))], "its checks breaks its schema's pattern"),
+            (vec![INTENT.into(), with(WORDS, "why", json!(7))], "its why breaks its schema's type (string)"),
             // who wrote it, and when, is said and never assumed
             (vec![INTENT.into(), envelope("issuer", None)], "it has no issuer"),
             (vec![INTENT.into(), envelope("issuer_type", None)], "it has no issuer_type"),
@@ -551,8 +637,7 @@ mod tests {
             // H3
             (vec![tags.clone(), about(&tags)], "tag says another change"),
             (vec![empty.clone(), about(&empty)], "its intent has no summary"),
-            (vec![INTENT.into(), w("why", "The list ran\noff the page, so it wraps.")], ".qual:2: "),
-            (vec![INTENT.into(), w("extra", "x")], ".qual:2: "),
+            (vec![INTENT.into(), w("why", "The list ran\noff the page, so it wraps.")], ".qual:2: its why breaks its schema's pattern"),
             (vec![INTENT.into(), WORDS.into(), "{\"type\":".into()], ".qual:3 is not a record"),
             (vec![INTENT.into(), WORDS.replace("ran off", "fell off")], "its id is not its contents'"),
             (vec![INTENT.replace("ten rows", "six rows"), WORDS.into()], "the intent's id is not its contents'"),
@@ -594,5 +679,9 @@ mod tests {
         let mut lost = v["body"].clone();
         lost["references"] = json!("0".repeat(64));
         assert!(add(&lost).unwrap_err().contains("no .qual file here has a live intent"));
+        lost["references"] = json!("orrery");
+        assert_eq!(add(&lost).unwrap_err(), "its references is not an intent's id (64 hex characters)");
+        lost.as_object_mut().unwrap().remove("title");
+        assert_eq!(misfit(WORDS_SCHEMA, &lost), "it has no title");
     }
 }
