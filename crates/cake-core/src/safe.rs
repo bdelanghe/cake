@@ -32,7 +32,7 @@ static ACTS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
 /// What only a record's own words are held to: a repository's template may have links and boxes.
 /// A word starts after anything but a letter or a digit: Markdown's `_` is no part of one, as it is
 /// for `\b` and `\w`. The secrets are common shapes, a net and not a guarantee.
-static WORDS: LazyLock<[(Regex, &str); 11]> = LazyLock::new(|| {
+static WORDS: LazyLock<[(Regex, &str); 12]> = LazyLock::new(|| {
     [
         (regex(r"<[A-Za-z/!?]|&#?\w+;"), "HTML"),
         (regex(r"!\[|\]\s*[(\[:]"), "a Markdown link or image (write a bare address)"),
