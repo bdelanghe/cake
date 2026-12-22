@@ -64,6 +64,7 @@ fn world_at(full_name: &str) -> World {
              *'-X PUT'*merge-async*) cp '{d}/body' '{d}/merge-body.json'; [ -f '{d}/after-merge.json' ] && cp '{d}/after-merge.json' '{d}/pr.json'; [ -f '{d}/read-fails-after-merge' ] && touch '{d}/read-fails'; printf 'HTTP/2.0 202 Accepted\\n\\n{{\"status\":\"pending\",\"details\":{{\"uuid\":\"u1\"}}}}' ;;\n\
              *merge-async/u1*) ok; if [ -f '{d}/stays-pending' ]; then printf '{{\"status\":\"pending\"}}'; else printf '{{\"status\":\"merged\",\"details\":{{\"message\":\"merged\"}}}}'; fi ;;\n\
              *check-runs*) ok; cat '{d}/checks.json' ;;\n\
+             *contents/cake/live/pr-text.toml*) if [ -f '{d}/asks' ]; then cat '{d}/asks'; else printf 'HTTP/2.0 404 Not Found\\n\\n{{\"message\":\"Not Found\"}}'; fi ;;\n\
              *rules/branches/*) ok; printf '[]' ;;\n\
              *stacks*) ok; printf '[]' ;;\n\
              *'pulls?head='*) ok; cat '{d}/pulls.json' ;;\n\
@@ -483,7 +484,9 @@ fn the_pull_request_the_slices_commit_and_the_squash_say_the_same_checked_words(
     assert_eq!(text["pull_request_sha256"], cake_core::pins::sha256(canon));
     let o = cake(&w, &[&SERVE[..], &["t.toml", "--dry-run"]].concat());
     let said = String::from_utf8_lossy(&o.stdout).to_string();
-    assert!(said.contains(&format!("pull request one: sha256 {}\n{canon}\n", cake_core::pins::sha256(canon))), "{said}");
+    let line = said.lines().find(|l| l.starts_with("pull request one: sha256 ")).unwrap();
+    assert!(line.contains(&cake_core::pins::sha256(canon)) && line.contains("not of what GitHub is sent"), "{line}");
+    assert!(line.contains("plan_sha256") && said.contains(&format!("{line}\n{canon}\n")), "{said}");
     let words = "The list ran off the page.\n\nthe list shows ten rows.";
     let o = cake(&w, &["bake", "--apply", "--plan", "plan.toml", "--wip", "wip", "--targets", "t.toml"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -512,6 +515,10 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     // the stand-in GitHub has no labels
     refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh"]].concat()), "has no `cake` label");
     refused(land_signing_with(&w, "o/r", &[], &["--wip", "main"]), "derived from typed words");
+    // a wip that is here and cannot be read is no "no": a branch whose commit is gone
+    std::fs::write(w.dir.join(".git/refs/heads/gone"), format!("{}\n", "1".repeat(40))).unwrap();
+    refused(land_signing_with(&w, "o/r", &[], &["--wip", "gone"]), "git ls-tree");
+    assert!(!std::fs::read_to_string(&w.log).unwrap_or_default().contains("contents/"), "GitHub was asked");
     std::fs::write(w.dir.join("none.toml"), "").unwrap();
     refused(land_signing_with(&w, "o/r", &[], &["--wip", "wip", "--targets", "none.toml"]), "no agent names");
     std::fs::write(w.dir.join("named.toml"), "agent_names = [\"page\"]\n").unwrap();
@@ -521,6 +528,32 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     says(&w, "feat(list): shorten the list", &body.replace("ran off", "fell off"));
     refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh", "--update"]].concat()), "then send with --expect-plan");
     refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
+}
+
+/// Where there is no wip to read, GitHub says whether the repository asks for typed words. Only a plain
+/// no lands.
+#[test]
+fn with_no_wip_here_a_landing_asks_github_for_typed_words() {
+    let w = world_at("o/r");
+    let o = land(&w, "o/r");
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(o.status.success() && err.contains("GitHub has no cake/live/pr-text.toml at its default branch"), "{err}");
+    assert_eq!(merges(&w), 1);
+    assert!(std::fs::read_to_string(&w.log).unwrap().contains("contents/cake/live/pr-text.toml?ref=HEAD"));
+    for (answer, says) in [
+        ("HTTP/2.0 200 OK\n\n{\"type\":\"file\"}", "o/r asks for typed words"),
+        ("HTTP/2.0 404 Not Found\n\n{\"message\":\"No commit found for the ref x\"}", "is not known"),
+        ("HTTP/2.0 403 Forbidden\n\n{\"message\":\"no\"}", "-> 403"),
+        ("HTTP/2.0 500 Internal Server Error\n\n{\"message\":\"no\"}", "-> 500"),
+    ] {
+        let w = world_at("o/r");
+        std::fs::write(w.dir.join("asks"), answer).unwrap();
+        let o = land_signing_with(&w, "o/r", &[], &["--wip", "wip/x"]);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && err.contains(says), "{says}: {err}");
+        assert_eq!(merges(&w), 0, "{says}");
+        assert!(std::fs::read_to_string(&w.log).unwrap().contains("pr-text.toml?ref=wip%2Fx"), "{says}");
+    }
 }
 
 /// With test keys standing in for Bobby's (a `test-signers` build; the packaged binary has only
