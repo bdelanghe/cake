@@ -444,10 +444,6 @@ fn serve_pass(
     let head = run(c, "git", &["rev-parse", "--verify", "-q", &format!("{seen}^{{commit}}")])?
         .trim()
         .to_string();
-    if cake_core::words::opted(c, &head)? {
-        let why = format!("not served: with {} a person serves each pull request", cake_core::words::CONFIG);
-        return Ok(outcome(&head, "not-served", why));
-    }
     let served = served_file(state, w);
     if std::fs::read_to_string(&served).unwrap_or_default().trim() == head {
         return Ok(outcome(&head, "unchanged", "already served".into()));
@@ -464,6 +460,10 @@ fn serve_pass(
     let cut = cake_core::cut::Cut::load(&text)?;
     let trunk = cut.trunk().to_string();
     run(c, "git", &["fetch", "-q", "origin", &trunk])?;
+    if cake_core::words::asked(c, &format!("origin/{trunk}"), &head)?.is_some() {
+        let why = format!("not served: with {} a person serves each pull request", cake_core::words::CONFIG);
+        return Ok(outcome(&head, "not-served", why));
+    }
     let s = |p: &Path| p.to_string_lossy().to_string();
     let (lock, pins) = (s(&w.dir.join("cake.lock")), s(&w.dir.join("cake.pins")));
     let common = [

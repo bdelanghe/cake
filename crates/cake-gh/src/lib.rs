@@ -657,12 +657,12 @@ fn plain(body: &str) -> String {
     b.replace("[x] ", "[ ] ").replace("[X] ", "[ ] ").trim_end().to_string()
 }
 
-/// Which of `p`'s title and description say something `w` does not. A tick and the stack line's
-/// numbers are not differences.
+/// Which of `p`'s title and description say something `w` does not. A tick is no difference, and nor is
+/// which pull requests the stack line names: they change as the stack lands.
 pub fn hand_edits(w: &Want, p: &Pr) -> Vec<&'static str> {
     let text = |b: &str| {
         let mut b = plain(b);
-        if let Some(line) = stack_line_range(&b) {
+        if let Some(line) = stack_line_range(&b).filter(|l| is_stack_line(&b[l.clone()])) {
             b.replace_range(line, "Stack");
         }
         b
@@ -670,6 +670,23 @@ pub fn hand_edits(w: &Want, p: &Pr) -> Vec<&'static str> {
     let title = (p.title != w.title).then_some("title");
     let body = (text(&p.body) != text(&w.body)).then_some("description");
     title.into_iter().chain(body).collect()
+}
+
+/// `line` is exactly what [`stack_line`] writes, with any numbers and branch names. A name has no space,
+/// so no other words fit.
+fn is_stack_line(line: &str) -> bool {
+    let link = |s: &str| {
+        let number = s.strip_prefix('#').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        let name = s.strip_prefix('`').and_then(|s| s.strip_suffix('`'));
+        number || name.is_some_and(|n| !n.is_empty() && !n.contains(|c: char| c == '`' || c.is_whitespace()))
+    };
+    let Some(on) = line.strip_prefix("Stack: on ").and_then(|l| l.strip_suffix('.')) else {
+        return false;
+    };
+    match on.split_once(", under ") {
+        Some((into, above)) => link(into) && link(above),
+        None => link(on),
+    }
 }
 
 fn stack_line_range(body: &str) -> Option<std::ops::Range<usize>> {

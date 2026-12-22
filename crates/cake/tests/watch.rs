@@ -221,6 +221,20 @@ fn main_moving_between_two_passes_is_stood_pushed_and_served_by_the_next_pass() 
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), new);
 }
 
+/// Main asks for typed words and the wip is not stood on it yet: nothing is served.
+#[test]
+fn a_wip_whose_trunk_asks_for_typed_words_is_not_served() {
+    let w = world();
+    let t = targets(&w, "o/r", true);
+    move_main(&w, "d.txt", "d\n");
+    std::fs::create_dir_all(w.root.join("seed/cake")).unwrap();
+    move_main(&w, "cake/pr-text.toml", "record = \"pr-words/v1\"\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["state"], "not-served", "{v}");
+    assert_eq!((heads(&w), calls(&w)), (before, String::new()));
+}
+
 /// Another standing run holds the clone, pass after pass, after a stand that conflicted. Each
 /// skipped pass says so in its detail (not "did not finish") and keeps the conflict's record, so
 /// the page still shows the real failure; only the skip count moves. The third skip in a row is

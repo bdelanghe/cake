@@ -3,13 +3,13 @@
 //! repository's own template boxes it makes one checked [`PullRequest`], and the title, the description
 //! and the commit messages are views of it. Text that may not be public is refused, never rewritten.
 //!
-//! A repository asks for this with [`CONFIG`] on its wip; one without it is served as before.
+//! A repository asks for this with [`CONFIG`] on its trunk; one without it is served as before.
 //! `docs/derived-prs.md` has the rules.
 
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -35,8 +35,9 @@ const SCHEMAS: &str = "https://idem.is/schema/bdelanghe/cake/";
 /// URL. The type is hashed into the record's id, so once a real record exists this never changes.
 const TYPES: &str = "idem:schema/bdelanghe/cake/";
 const WORDS_V1: &str = "pr-words/v1";
-/// The file that asks for this, beside the plan: `record = "pr-words/v1"`.
-pub const CONFIG: &str = "cake/live/pr-text.toml";
+/// The file that asks for this, on the trunk: `record = "pr-words/v1"`. It is outside `cake/live/`, which
+/// plans keep in the fridge, so a slice can carry it there.
+pub const CONFIG: &str = "cake/pr-text.toml";
 
 /// How a description's last line starts: landing knows typed words by it.
 pub const RECORDS: &str = "Records: intent ";
@@ -45,32 +46,17 @@ pub const RECORDS: &str = "Records: intent ";
 const ENVELOPE: [&str; 8] =
     ["metabox", "type", "subject", "issuer", "issuer_type", "created_at", "id", "body"];
 
-/// Whether the wip has [`CONFIG`].
-pub fn opted(repo: &Path, wip: &str) -> Result<bool> {
-    let there = git(repo, &["ls-tree", "--full-tree", "--name-only", wip, "--", CONFIG], &[], None)?;
-    Ok(!there.trim().is_empty())
-}
-
-/// [`opted`], or `None` when `wip` is not here: no such ref or commit, or no repository. One that is here
-/// and cannot be read is an error.
-pub fn opted_here(repo: &Path, wip: &str) -> Result<Option<bool>> {
-    // git takes any full id for one that resolves, so an id is looked up as a commit
-    let id = wip.len() >= 40 && wip.bytes().all(|b| b.is_ascii_hexdigit());
-    let name = if id { format!("{wip}^{{commit}}") } else { wip.to_string() };
-    let o = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", &name])
-        .env("LC_ALL", "C")
-        .output()
-        .context("run git")?;
-    let said = String::from_utf8_lossy(&o.stderr);
-    match o.status.code() {
-        Some(0) => opted(repo, wip).map(Some),
-        Some(1) => Ok(None),
-        Some(128) if said.contains("not a git repository") => Ok(None),
-        _ => bail!("git cannot say whether {wip} is here: {}", said.trim()),
+/// Which has [`CONFIG`], and so its settings: the wip, else the base it is cut from. A wip that deletes the
+/// file is still asked for typed words until that lands. Every verb asks this one question; `None` is no
+/// answer for the trunk, which may be newer than both.
+pub fn asked<'a>(repo: &Path, base: &'a str, wip: &'a str) -> Result<Option<&'a str>> {
+    for at in [wip, base] {
+        let there = git(repo, &["ls-tree", "--full-tree", "--name-only", at, "--", CONFIG], &[], None)?;
+        if !there.trim().is_empty() {
+            return Ok(Some(at));
+        }
     }
+    Ok(None)
 }
 
 /// The type of a words record.
@@ -266,13 +252,13 @@ pub struct House {
 }
 
 impl House {
-    /// `None` when the wip does not have [`CONFIG`].
+    /// `None` when neither the wip nor its base has [`CONFIG`].
     pub fn read(repo: &Path, base: &str, wip: &str) -> Result<Option<House>> {
         let names = |at: &str| git(repo, &["ls-tree", "-r", "--name-only", at], &[], None);
         let show = |at: &str, name: &str| git(repo, &["cat-file", "-p", &format!("{at}:{name}")], &[], None);
-        if !opted(repo, wip)? {
+        let Some(at) = asked(repo, base, wip)? else {
             return Ok(None);
-        }
+        };
         let here = names(wip)?;
         let mut quals = vec![];
         for n in here.lines().filter(|n| *n == ".qual" || n.ends_with("/.qual")) {
@@ -285,7 +271,7 @@ impl House {
             there.lines().find(|n| n.to_lowercase() == want)
         });
         let template = template.map(|n| show(base, n)).transpose()?.unwrap_or_default();
-        Ok(Some(House::load(&show(wip, CONFIG)?, &quals, &template)))
+        Ok(Some(House::load(&show(at, CONFIG)?, &quals, &template)))
     }
 
     /// The same, from text: [`CONFIG`]'s, each `.qual` file's name and text, and the template's.

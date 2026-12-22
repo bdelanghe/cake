@@ -43,7 +43,7 @@ A plan that is still pinned (`cake plate`) sees its PR bodies change once, becau
 
 ## Typed words
 
-A repository can ask for more: a title, a reason and a commit message that are checked before anything is sent. It asks with a file on its wip, `cake/live/pr-text.toml`, that says exactly `record = "pr-words/v1"`. Without that file nothing changes. Keep the file in the fridge or in a slice, like any other.
+A repository can ask for more: a title, a reason and a commit message that are checked before anything is sent. It asks with a file on its trunk, `cake/pr-text.toml`, that says exactly `record = "pr-words/v1"`. Without that file nothing changes. Land the file on main; a wip stood on main then has it. A wip that has the file before main does is held to it too, and so is one that deletes it, until the deletion lands.
 
 - **The words** are a Qualifier record whose type is `idem:schema/bdelanghe/cake/pr-words/v1`, only in that short form: the full `https://idem.is` address is the schema's own `$id` (`cake_core::words`; the schema is `crates/cake-core/schema/pr-words-v1.json`): `change`, `scope`, `title`, `why`, optional `checks`, and `references`, the id of the intent they speak for. New words name the old in `supersedes`.
 - **To write one:** `cake pr-words BODY.json --issuer URI --issuer-type human|ai` checks it and shows what it gives. Who wrote it has no default: a record without `issuer`, `issuer_type` or `created_at` holds its slice. It is a claim, not a proof; `--apply` adds the line to the `.qual` file that has the intent.
@@ -52,9 +52,11 @@ A repository can ask for more: a title, a reason and a commit message that are c
 - **A slice is held, with the reason on stderr,** when its words are missing, doubled or malformed, when a `.qual` line cannot be read, or when the template has a ticked box. `qualifier compact --snapshot` folds the intent away and leaves its words: record the intent again, then its words.
 - **A held slice** is not plated, served or landed, and `bake --apply` writes no branch.
 - **cake never ticks a box.** A person's tick is not a difference. When other text must change, the dry run says which ticks would be cleared, and the send needs `--expect-plan` with the hash the dry run printed.
-- **A landing** stops when the title or description on GitHub was edited, or when the wip is here and cannot be read. Where the wip is not here, cake asks GitHub for the file at that wip, or on the default branch when no `--wip` is given: if it is there, or GitHub does not say, nothing lands. The signing notice is added after the checked words; an approval note stays in the audit log.
+- **A landing** stops when the title or description on GitHub was edited, or when the wip does not have the slice. If neither the wip nor its base asks for typed words, cake asks GitHub for `cake/pr-text.toml` on the trunk. If it is there, land from the slice's stood wip. If GitHub does not say, nothing lands: try again. The signing notice is added after the checked words; an approval note stays in the audit log.
+- **The stack line** may name other pull requests than cake sent, because they change as the stack lands. Any other text in it is an edit.
 - **The `cake` label** must exist in the repository. cake does not make it: a send without it stops before anything is sent.
-- `cake watch` does not serve such a repository: a person serves each pull request. `land --prs` and `land --queue` do not read the words.
+- `cake watch` does not serve such a repository: a person serves each pull request.
+- **This guards `cake land` only.** GitHub's own merge button, `land --prs` and `land --queue` do not read the words.
 
 ## Every qual is cited pinned
 

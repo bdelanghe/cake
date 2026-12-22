@@ -954,32 +954,44 @@ fn gh_get(client: &cake_gh::client::Client, path: &str) -> Result<serde_json::Va
     Ok(v)
 }
 
-/// Stop unless GitHub says that `gh_repo` does not ask for typed words at `wip`, which is not here to
-/// read. What GitHub does not answer is not a no.
-fn untyped_on_github(client: &cake_gh::client::Client, gh_repo: &str, wip: &str) -> Result<()> {
+/// Stop unless GitHub says that `gh_repo` does not ask for typed words on its `trunk`: neither `wip` nor
+/// its base is known here to ask. What GitHub does not answer is not a no.
+fn untyped_on_github(client: &cake_gh::client::Client, gh_repo: &str, trunk: &str, wip: &str) -> Result<()> {
     let config = cake_core::words::CONFIG;
-    let path = format!("/repos/{gh_repo}/contents/{config}?ref={}", cake_gh::read::enc(wip));
-    let (st, v) = client.send_fresh(
+    let path = format!("/repos/{gh_repo}/contents/{config}?ref={}", cake_gh::read::enc(trunk));
+    let answer = client.send_fresh(
         &cake_gh::Request {
             method: "GET".into(),
             path: path.clone(),
             body: serde_json::Value::Null,
             slice: None,
         },
-    )?;
-    // GitHub reads HEAD as the default branch
-    let at = if wip == "HEAD" { "its default branch" } else { wip };
-    match st {
-        404 if v["message"].as_str().is_some_and(|m| m.starts_with("No commit found")) => bail!(
-            "{wip} is not here and not on GitHub, so whether {gh_repo} asks for typed words is not known: name its wip with --wip; nothing was sent"
+    );
+    let said = match answer {
+        // a trunk GitHub does not have is a 404 too, with another message
+        Ok((404, v)) if v["message"] == "Not Found" => return Ok(()),
+        Ok((200..=299, _)) => bail!(
+            "{gh_repo} asks for typed words ({config} on {trunk} on GitHub), and {wip} here does not show it: fetch, stand the wip and land from it; nothing was sent"
         ),
-        404 => eprintln!("no {wip} here to read; GitHub has no {config} at {at}, so this landing has no typed words"),
-        200..=299 => bail!(
-            "{gh_repo} asks for typed words ({config} at {at} on GitHub), and there is no {wip} here to read: land it from its wip; nothing was sent"
-        ),
-        _ => bail!("GET {path} -> {st}: {v}; nothing was sent"),
-    }
-    Ok(())
+        Ok((st, v)) => format!("{st}: {v}"),
+        Err(e) => format!("{e:#}"),
+    };
+    bail!(
+        "GitHub gave no answer on whether {gh_repo} asks for typed words, so nothing was sent. This is not about the pull request's own text: try again (GET {path} -> {said})"
+    )
+}
+
+/// Whether the wip that was iced changes something for `slice`: its step is not the step below it. A plan
+/// that takes a path ices on a wip where that path is the base's.
+fn has_slice(repo: &std::path::Path, iced: &lock::Lock, slice: &str) -> bool {
+    let Some(i) = iced.steps.iter().position(|s| s.owner == slice) else {
+        return false;
+    };
+    let below = match i.checked_sub(1) {
+        Some(b) => Some(iced.steps[b].tree.clone()),
+        None => tree::tree_of(repo, &iced.base),
+    };
+    below.is_some_and(|b| b != iced.steps[i].tree)
 }
 
 /// Ask the people a slice names only while its open PR's checks pass right now: for each want whose
@@ -2869,6 +2881,7 @@ fn main() -> Result<()> {
         Some("land") => {
             // a bors-style queue (cake-gh land.rs): the longest ready run from the bottom of the
             // first ready chain lands one PR at a time from the bottom. Dry run unless --apply.
+            valued(&args, "--wip")?;
             let cut = load()?;
             let gh_repo = arg(&args, "--github-repo", "");
             let url = arg(&args, "--github", "");
@@ -2878,19 +2891,19 @@ fn main() -> Result<()> {
                 );
             }
             // typed words: the squash says what the records say, so they are read and checked here.
-            // A wip that is here and cannot be read stops the landing. One that is not here is asked
-            // about on GitHub (below), where typed words do not land without it
-            let asked = cake_core::words::opted_here(&repo, &wip)?;
-            let typed = asked == Some(true);
-            let ws = if typed {
-                let base = base_of(&cut);
+            // Not asked for here, or not readable here, is no answer: GitHub's trunk is asked (below)
+            let base = base_of(&cut);
+            let typed = cake_core::words::asked(&repo, &base, &wip)
+                .inspect_err(|e| eprintln!("whether {wip} here asks for typed words cannot be read: {e:#}"))
+                .is_ok_and(|at| at.is_some());
+            let (ws, iced) = if typed {
                 let iced = lock::ice(&repo, &base, &wip, &plan_text()?, &cut).map_err(|why| {
                     let why: Vec<String> = why.iter().map(|w| w.to_string()).collect();
                     anyhow::anyhow!("not iced; not landing:\n{}", why.join("\n"))
                 })?;
-                derived_wants(&repo, &base, &wip, &cut, &iced, &args)?.0
+                (derived_wants(&repo, &base, &wip, &cut, &iced, &args)?.0, Some(iced))
             } else {
-                cake_gh::wants(&cut)?
+                (cake_gh::wants(&cut)?, None)
             };
             // every GitHub request of this landing, as the declared account when there is one
             let client = github_client(&args, &url, &gh_repo)?;
@@ -2898,8 +2911,8 @@ fn main() -> Result<()> {
             else {
                 bail!("cake land reads GitHub through --github");
             };
-            if asked.is_none() {
-                untyped_on_github(&client, &gh_repo, &wip)?;
+            if !typed {
+                untyped_on_github(&client, &gh_repo, cut.trunk(), &wip)?;
             }
             let pins = pins_now(&args)?;
             let trunk = cut.trunk().to_string();
@@ -3033,19 +3046,22 @@ fn main() -> Result<()> {
                 &landed,
             )?;
             let apply = args.iter().any(|a| a == "--apply");
-            // typed words: a held slice, or a title or description edited since cake sent it, does
-            // not land; asked before anyone is asked to sign
+            // typed words: a slice this wip does not have, a held one, or one whose title or description
+            // was edited since cake sent it does not land; asked before anyone is asked to sign
             let lands = landing.request.as_ref().and_then(|r| r.path.rsplit('/').nth(1)?.parse::<u64>().ok());
             let landing_pr = open.iter().find(|p| Some(p.number) == lands);
             if !typed && landing_pr.is_some_and(|p| p.body.lines().any(|l| l.starts_with(cake_core::words::RECORDS))) {
                 bail!("its description is derived from typed words, and {wip} here does not have {}: land it from its wip; nothing was sent", cake_core::words::CONFIG);
             }
-            if typed
+            if let Some(iced) = &iced
                 && let Some(p) = landing_pr
                 && let Some(w) = ws.list.iter().find(|w| w.head == p.head)
             {
                 let edits = cake_gh::hand_edits(w, p);
                 let why = match &w.held {
+                    _ if !has_slice(&repo, iced, &w.slice) => {
+                        Some(format!("this wip does not have slice {}; land it from its wip", w.slice))
+                    }
                     Some(why) => Some(format!("held: {why}")),
                     None if edits.is_empty() => None,
                     None => Some(format!(
@@ -3975,7 +3991,7 @@ fn main() -> Result<()> {
             )?;
             let apply = args.iter().any(|a| a == "--apply");
             // typed words: a commit is pushed as it is baked, so a held slice gets no branch
-            if cake_core::words::opted(&repo, &wip)? {
+            if cake_core::words::asked(&repo, &base, &wip)?.is_some() {
                 let (_, held) = derived_wants(&repo, &base, &wip, &cut, &iced, &args)?;
                 let held: Vec<&str> =
                     baked.iter().filter(|b| held.contains(&b.slice)).map(|b| b.slice.as_str()).collect();
