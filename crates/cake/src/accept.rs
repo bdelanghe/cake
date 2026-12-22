@@ -270,8 +270,12 @@ impl Record {
         s
     }
 
-    /// The squash commit's extra message: the same record, short.
-    pub fn commit_message(&self) -> Option<String> {
+    /// The squash commit's extra message: the same record, short. None beside `typed` words: this is
+    /// not checked text, and stays in the audit log.
+    pub fn commit_message(&self, typed: bool) -> Option<String> {
+        if typed {
+            return None;
+        }
         if self.accepted_failed.is_none()
             && let (Some(ap), Some(plan), false) =
                 (&self.approval, &self.plan_sha256, self.classes.is_empty())
@@ -346,6 +350,19 @@ mod tests {
         }
         let c = chitin.to_string_lossy().to_string();
         (d, c)
+    }
+
+    #[test]
+    fn the_approval_note_stays_out_of_a_commit_with_typed_words() {
+        let approval = Approval { msg_id: "257512d8".into(), from: "bobby".into(), ts: "".into(), verified: "key".into(), text: "".into() };
+        let r = Record {
+            at: "".into(), repo: "o/r".into(), stack: None, merge_index: 1, status: None, reason: None, merged_at: None,
+            plan_sha256: Some("abc".into()), accepted_failed: Some(ACCEPTABLE.into()), approval: Some(approval),
+            signatures_ruling: None, merge_signature: None, off_signed_base: None, signed_base_unchecked: None,
+            classes: vec![], slices: vec![], landing_pr: None, applied: true, result: Value::Null,
+        };
+        assert!(r.commit_message(false).unwrap().contains("chitin 257512d8"));
+        assert_eq!(r.commit_message(true), None);
     }
 
     #[test]

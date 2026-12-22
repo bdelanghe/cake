@@ -121,6 +121,7 @@ const USAGE: &str = "usage: cake <verb> [--repo R] [--base B] [--wip W] [--plan 
   ice --check --github-repo o/r --open pulls.json [--stacks stacks.json]   also fails when GitHub drifted from what the cake derives (bodies, titles, bases, draft, assignees, reviewers, labels, stack)
   crumbs  explain why a cake is not iced: the hunks no slice claims
   crumbs --propose   the draft slices those hunks would be, one per intent record (its slice:<id> tag), as text to add to the plan's end; writes and sends nothing
+  pr-words BODY.json --issuer URI --issuer-type human|ai [--targets FILE] [--apply]   check a pr-words record and show its line, title and commit message; who wrote it is always said, never assumed; --apply adds the line to the .qual file that has its intent (docs/derived-prs.md)
   names jsonl <file>   convert a legacy qualifier names registry to JSONL on stdout
   names compare --old <jsonl> --new <jsonl> --base <rev> --wip <rev> [--prefix pay.]
                        compare the changed lines reached by each name
@@ -600,6 +601,79 @@ fn empty_slices(repo: &std::path::Path, base: &str, iced: &lock::Lock) -> Result
     Ok(out)
 }
 
+/// The operator's agent names: `agent_names` of every targets file. Words that hold one stay private.
+fn agent_names(args: &[String]) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Names {
+        #[serde(default)]
+        agent_names: Vec<String>,
+    }
+    let mut names = vec![];
+    for f in targets_of(args) {
+        let t: Option<Names> = std::fs::read_to_string(&f).ok().and_then(|t| toml::from_str(&t).ok());
+        let t = t.ok_or_else(|| format!("{}: its agent_names cannot be read", f.display()))?;
+        names.extend(t.agent_names.into_iter().filter(|n| !n.trim().is_empty()));
+    }
+    if names.is_empty() {
+        return Err("no agent names to check its words against: the operator's targets file needs `agent_names = [\"...\"]` above its first `[[...]]` table".into());
+    }
+    Ok(names)
+}
+
+/// [`derived_wants`] in a repository with typed words (`cake_core::words`): each slice's title,
+/// description and squash message are views of its one checked pull request. Why a slice is held
+/// goes to stderr.
+fn typed_wants(
+    repo: &std::path::Path,
+    house: &cake_core::words::House,
+    facts: &[cake_core::derive::Facts],
+    mut ws: cake_gh::Wants,
+    records: &[cake_core::qual::Record],
+    args: &[String],
+) -> Result<(cake_gh::Wants, Vec<String>)> {
+    let names = agent_names(args);
+    let mut held = vec![];
+    for w in &mut ws.list {
+        let f = facts
+            .iter()
+            .find(|f| f.slice == w.slice)
+            .ok_or_else(|| anyhow::anyhow!("{}: no slice tree in the lock", w.slice))?;
+        let files: Vec<String> = f.files.iter().map(|f| f.path.clone()).collect();
+        let place = cake_core::derive::Place {
+            n: w.n,
+            m: w.m,
+            into: w.base.clone(),
+            above: w.above.clone(),
+        };
+        let made: Result<_, String> = (|| {
+            let (text, pins) = house.pinned(repo, &w.slice, &files, records)?;
+            if text.names_an_agent(names.as_ref().map_err(String::clone)?) {
+                return Err("its words name an agent".into());
+            }
+            let object = house.pull_request(&w.slice, &text, &place)?;
+            Ok((text, pins, object))
+        })();
+        // GitHub's own labels stay, and `cake` is added
+        w.labels = None;
+        match made {
+            Ok((text, pins, object)) => {
+                w.body = cake_core::words::description(&object);
+                w.commit = Some(text.commit());
+                w.title = text.title;
+                w.pins = pins.iter().map(|p| format!("{}@{}", p.id, p.sha)).collect();
+                w.object = Some(object);
+            }
+            Err(why) => {
+                eprintln!("held: {}: {why}", w.slice);
+                (w.title, w.body) = (String::new(), String::new());
+                w.held = Some(why);
+                held.push(w.slice.clone());
+            }
+        }
+    }
+    Ok((ws, held))
+}
+
 /// Every slice's PR, and the slices held (no intent record). A slice with an intent record on its
 /// files is rendered from its qualifier records and selectors (`cake_core::qual`); a held one has
 /// no title or body, and `serve pr` never sends it.
@@ -614,6 +688,15 @@ fn derived_wants(
     use cake_core::derive;
     let mut ws = cake_gh::wants(cut)?;
     let mut records = cake_core::qual::read(repo, wip)?;
+    let steps: Vec<(String, String)> = iced
+        .steps
+        .iter()
+        .map(|s| (s.owner.clone(), s.tree.clone()))
+        .collect();
+    let facts = derive::facts(repo, base, wip, &steps)?;
+    if let Some(house) = cake_core::words::House::read(repo, base, wip)? {
+        return typed_wants(repo, &house, &facts, ws, &records, args);
+    }
     // `--intents <map.json>`: each slice's intent from the cycles (its skill-tree node), for the
     // `--github-repo` repo's slices (every repo's without one)
     let map = arg(args, "--intents", "");
@@ -625,12 +708,6 @@ fn derived_wants(
         )?);
     }
     let mut held: Vec<String> = vec![];
-    let steps: Vec<(String, String)> = iced
-        .steps
-        .iter()
-        .map(|s| (s.owner.clone(), s.tree.clone()))
-        .collect();
-    let facts = derive::facts(repo, base, wip, &steps)?;
     // a slice that selects shows its selectors and what changed since the last serve: the
     // pressure against the lock on disk (`--lock`), the last iced state
     let (cut, pressure) = if cut.slices.iter().any(|s| !s.selects.is_empty()) {
@@ -1601,6 +1678,9 @@ fn main() -> Result<()> {
             // the body is derived as pinned (its glance says so), then recorded
             pins.pin(&slice, &tree, "");
             let (ws, _) = derived_wants(&repo, &base, &wip, &cut, &iced, &args)?;
+            if ws.list.iter().any(|w| w.slice == slice && w.held.is_some()) {
+                bail!("{slice}: it is held, so there is no text to hold still; not plated");
+            }
             let body = ws
                 .list
                 .iter()
@@ -2769,7 +2849,20 @@ fn main() -> Result<()> {
                     "usage: cake land --github-repo owner/name --github gh|http://127.0.0.1:PORT [--apply]"
                 );
             }
-            let ws = cake_gh::wants(&cut)?;
+            // typed words: the squash says what the records say, so they are read and checked here.
+            // A landing may run where there is no wip to read: a pull request with typed words does
+            // not land there (below)
+            let typed = cake_core::words::opted(&repo, &wip).unwrap_or(false);
+            let ws = if typed {
+                let base = base_of(&cut);
+                let iced = lock::ice(&repo, &base, &wip, &plan_text()?, &cut).map_err(|why| {
+                    let why: Vec<String> = why.iter().map(|w| w.to_string()).collect();
+                    anyhow::anyhow!("not iced; not landing:\n{}", why.join("\n"))
+                })?;
+                derived_wants(&repo, &base, &wip, &cut, &iced, &args)?.0
+            } else {
+                cake_gh::wants(&cut)?
+            };
             // every GitHub request of this landing, as the declared account when there is one
             let client = github_client(&args, &url, &gh_repo)?;
             let Some((open, _)) = github_state(&args, Some(&client), &gh_repo, &heads_of(&cut))?
@@ -2908,6 +3001,32 @@ fn main() -> Result<()> {
                 &landed,
             )?;
             let apply = args.iter().any(|a| a == "--apply");
+            // typed words: a held slice, or a title or description edited since cake sent it, does
+            // not land; asked before anyone is asked to sign
+            let lands = landing.request.as_ref().and_then(|r| r.path.rsplit('/').nth(1)?.parse::<u64>().ok());
+            let landing_pr = open.iter().find(|p| Some(p.number) == lands);
+            if !typed && landing_pr.is_some_and(|p| p.body.lines().any(|l| l.starts_with(cake_core::words::RECORDS))) {
+                bail!("its description is derived from typed words, and {wip} here does not have {}: land it from its wip; nothing was sent", cake_core::words::CONFIG);
+            }
+            if typed
+                && let Some(p) = landing_pr
+                && let Some(w) = ws.list.iter().find(|w| w.head == p.head)
+            {
+                let edits = cake_gh::hand_edits(w, p);
+                let why = match &w.held {
+                    Some(why) => Some(format!("held: {why}")),
+                    None if edits.is_empty() => None,
+                    None => Some(format!(
+                        "its {} on GitHub is not what its records say (`cake serve pr --update --dry-run` shows both)",
+                        edits.join(" and ")
+                    )),
+                };
+                match why {
+                    Some(why) if apply => bail!("#{}: {why}; nothing was sent", p.number),
+                    Some(why) => eprintln!("refused when applied: #{}: {why}", p.number),
+                    None => {}
+                }
+            }
             // the record of a landing past a failed check: printed, logged, commented, in the commit
             // the record of this merge call: one audit line (always), printed and commented on the
             // PR when it lands past a failed check
@@ -3049,7 +3168,7 @@ fn main() -> Result<()> {
             }
             let mut landing = landing;
             if let (Some(m), Some(req)) = (
-                record.as_ref().and_then(|r| r.commit_message()),
+                record.as_ref().and_then(|r| r.commit_message(typed)),
                 landing.request.as_mut(),
             ) {
                 req.body["commit_message"] = json!(m);
@@ -3158,6 +3277,9 @@ fn main() -> Result<()> {
                     )?;
                     // before asking for a signature: is this the pull request the line names
                     st.matches(&seen.context("GitHub did not return the pull request")?)?;
+                    if typed && let [found, ..] = cake_core::safe::acts(&st.text())[..] {
+                        bail!("the line to sign has {found}, and it goes into the commit message");
+                    }
                     let mode = cake_sign::Mode::parse(&arg(&args, "--sign", "auto"))?;
                     let wait: u64 = arg(&args, "--sign-wait", "900")
                         .parse()
@@ -3187,8 +3309,9 @@ fn main() -> Result<()> {
                         return Err(e.context(no));
                     }
                 };
+                let audit = if typed { "cake's audit log" } else { "<cake state>/land-audit.jsonl" };
                 let line = format!(
-                    "Landed by cake land on Bobby's {} signature {} over `{}`. Audit: <cake state>/land-audit.jsonl.",
+                    "Landed by cake land on Bobby's {} signature {} over `{}`. Audit: {audit}.",
                     proof.by, proof.reference, proof.text
                 );
                 // a passkey landing says so on main too: its notice is the last paragraph of
@@ -3201,6 +3324,10 @@ fn main() -> Result<()> {
                     Some(m) => format!("{m}\n\n{line}"),
                     None => line,
                 });
+                let whole = req.body["commit_message"].as_str().unwrap_or("");
+                if typed && let [found, ..] = cake_core::safe::acts(whole)[..] {
+                    bail!("the commit message with its signing line has {found}; {no}");
+                }
                 // A passkey landing carries a notice: `obtain` already wrote it to stderr, it is
                 // in the commit message above, and here it goes into the audit record with the proof. This is where a push
                 // notice to Bobby would hook in (`proof.notice` is `Some` exactly when a passkey
@@ -3738,6 +3865,35 @@ fn main() -> Result<()> {
             }
             println!("{slice}: is exactly its slice, with its intent recorded");
         }
+        Some("pr-words") => {
+            // a words record for an intent that is recorded: the only change is one line in a .qual file
+            let (from, issuer) = (args.get(1).cloned().unwrap_or_default(), arg(&args, "--issuer", ""));
+            // no default: a flag left out never says a person wrote it
+            let kind = arg(&args, "--issuer-type", "");
+            let known = ["human", "ai"].contains(&kind.as_str());
+            if from.is_empty() || from.starts_with("--") || issuer.is_empty() || issuer.starts_with("--") || !known {
+                bail!("usage: cake pr-words BODY.json --issuer URI --issuer-type human|ai [--targets FILE] [--apply]");
+            }
+            let body = std::fs::read_to_string(&from).with_context(|| format!("read {from}"))?;
+            let body: serde_json::Value = serde_json::from_str(&body).with_context(|| from.clone())?;
+            let quals = cake_core::words::on_disk(&repo)?;
+            let at = cake_gh::shop::iso_second(ts);
+            let (file, line, text) = cake_core::words::write(&quals, &issuer, &kind, &at, &body).map_err(anyhow::Error::msg)?;
+            if text.names_an_agent(&agent_names(&args).map_err(anyhow::Error::msg)?) {
+                bail!("its words name an agent; nothing was written");
+            }
+            println!("{line}\n\n{}\n\n{}\n", text.title, text.commit());
+            if args.iter().any(|a| a == "--apply") {
+                let mut now = std::fs::read_to_string(repo.join(&file))?;
+                if !now.is_empty() && !now.ends_with('\n') {
+                    now.push('\n');
+                }
+                std::fs::write(repo.join(&file), now + &line + "\n")?;
+                println!("written to {file}");
+            } else {
+                println!("dry run: --apply adds the first line to {file}");
+            }
+        }
         Some("bake") => {
             valued(&args, "--only")?;
             let text = plan_text()?;
@@ -3786,6 +3942,15 @@ fn main() -> Result<()> {
                     .map(|w| w[1].as_str()),
             )?;
             let apply = args.iter().any(|a| a == "--apply");
+            // typed words: a commit is pushed as it is baked, so a held slice gets no branch
+            if cake_core::words::opted(&repo, &wip)? {
+                let (_, held) = derived_wants(&repo, &base, &wip, &cut, &iced, &args)?;
+                let held: Vec<&str> =
+                    baked.iter().filter(|b| held.contains(&b.slice)).map(|b| b.slice.as_str()).collect();
+                if apply && !held.is_empty() {
+                    bail!("held: {}; no branch was written", held.join(", "));
+                }
+            }
             if apply {
                 cake_core::bake::apply(&repo, &baked)?;
             }
@@ -4094,12 +4259,15 @@ fn main() -> Result<()> {
                 .collect();
             // --derived-only (what `cake watch` passes): serve the rendered slices and name the
             // ones held back, instead of refusing the whole plan for one slice
+            // with typed words the reason was already said, slice by slice
+            let words = ws.list.iter().any(|w| w.commit.is_some() || w.held.is_some());
             if !typed.is_empty() && args.iter().any(|a| a == "--derived-only") {
                 let held: Vec<&str> = typed.iter().map(|id| id.as_str()).collect();
-                eprintln!(
-                    "held back (no intent record on its files; record one with `qualifier record intent <file> \"<why>\"`): {}",
-                    held.join(", ")
-                );
+                let why = match words {
+                    true => "for the reasons above",
+                    false => "no intent record on its files; record one with `qualifier record intent <file> \"<why>\"`",
+                };
+                eprintln!("held back ({why}): {}", held.join(", "));
                 if only.is_empty() {
                     only = cut.slices.iter().map(|s| s.id.clone()).collect();
                 }
@@ -4109,10 +4277,14 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
             } else if !typed.is_empty() {
-                let why = format!(
-                    "PR fields are rendered from qualifier records and selectors, never hand-typed: {} has no intent record on its files (record one with `qualifier record intent <file> \"<why>\"`)",
-                    typed.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", "),
-                );
+                let ids = typed.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ");
+                let why = if words {
+                    format!("held, for the reasons above: {ids}")
+                } else {
+                    format!(
+                        "PR fields are rendered from qualifier records and selectors, never hand-typed: {ids} has no intent record on its files (record one with `qualifier record intent <file> \"<why>\"`)"
+                    )
+                };
                 if dry {
                     eprintln!("refused when sent: {why}");
                 } else {
@@ -4139,14 +4311,35 @@ fn main() -> Result<()> {
                 .iter()
                 .filter(|(id, _)| only.is_empty() || only.contains(id))
                 .collect();
-            let inputs = if matches.is_empty() {
+            let mut inputs = if matches.is_empty() {
                 serde_json::to_string(&requests)?
             } else {
                 serde_json::to_string(&json!({"requests": requests, "matches": matches}))?
             };
+            // typed words: the text a request replaces is part of the plan, so an edit made on GitHub
+            // after the dry run is seen and never lost unread
+            let replaced: Vec<&cake_gh::Pr> = open_prs
+                .iter()
+                .filter(|p| {
+                    let path = format!("/repos/{gh_repo}/pulls/{}", p.number);
+                    let text = |r: &cake_gh::Request| !r.body["title"].is_null() || !r.body["body"].is_null();
+                    words && requests.iter().any(|r| r.method == "PATCH" && r.path == path && text(r))
+                })
+                .collect();
+            for p in &replaced {
+                inputs += &json!([p.number, p.title, p.body]).to_string();
+                if p.body.contains("[x] ") || p.body.contains("[X] ") {
+                    eprintln!("#{}: its ticked boxes would be cleared: tick them again", p.number);
+                }
+            }
             let plan_sha256 = cake_core::pins::sha256(&inputs);
             valued(&args, "--expect-plan")?;
             let expect = arg(&args, "--expect-plan", "");
+            if !dry && expect.is_empty() && !replaced.is_empty() {
+                bail!(
+                    "this replaces the title or description of an open pull request: run it with --dry-run, read it, then send with --expect-plan {plan_sha256}; nothing was sent"
+                );
+            }
             if !expect.is_empty() && expect != plan_sha256 {
                 bail!(
                     "the plan changed since it was approved: expected {expect}, it is now {plan_sha256}; nothing was sent"
@@ -4161,7 +4354,17 @@ fn main() -> Result<()> {
             let bodies: Vec<serde_json::Value> = ws
                 .list
                 .iter()
-                .map(|w| json!({"slice": w.slice, "title": w.title, "body": w.body, "pins": w.pins}))
+                .map(|w| {
+                    let mut b = json!({"slice": w.slice, "title": w.title, "body": w.body, "pins": w.pins});
+                    if words {
+                        b["pull_request"] = json!(w.object);
+                        let (canon, sum) = w.object.as_ref().map(cake_core::words::sealed).unzip();
+                        b["pull_request_canonical"] = json!(canon);
+                        b["pull_request_sha256"] = json!(sum);
+                        b["held"] = json!(w.held);
+                    }
+                    b
+                })
                 .collect();
             // --remote R: is each slice's branch (R/<head>) already the slice's tree?
             let remote = arg(&args, "--remote", "");
@@ -4186,6 +4389,19 @@ fn main() -> Result<()> {
             // cake's slice commits are unsigned (docs/signing.md): a branch whose rules require
             // signatures cannot take them. Checked on every gh run; a dry run warns, a send stops.
             let gh = client.as_ref().filter(|_| url == "gh");
+            // typed words: setting a label a repository does not have would make it, so it is looked
+            // for before anything is sent
+            if words
+                && let Some(client) = gh
+                && requests.iter().any(|r| r.path.ends_with("/labels"))
+                && let Err(e) = gh_get(client, &format!("/repos/{gh_repo}/labels/{}", cake_gh::CAKE_LABEL))
+            {
+                let why = format!("{gh_repo} has no `{}` label cake can read ({e:#}); cake does not make one", cake_gh::CAKE_LABEL);
+                if !dry {
+                    bail!("{why}; nothing was sent");
+                }
+                eprintln!("refused when sent: {why}");
+            }
             if let Some(client) = gh {
                 let mut signed = vec![];
                 for h in served_heads.clone() {
@@ -4300,6 +4516,14 @@ fn main() -> Result<()> {
                             b["title"].as_str().unwrap_or(""),
                             b["body"].as_str().unwrap_or("")
                         );
+                    }
+                }
+                // typed words: the object each title and body is a view of, and its hash
+                for b in &bodies {
+                    if let (Some(canon), Some(sum)) =
+                        (b["pull_request_canonical"].as_str(), b["pull_request_sha256"].as_str())
+                    {
+                        println!("pull request {}: sha256 {sum}\n{canon}", b["slice"].as_str().unwrap_or(""));
                     }
                 }
                 for b in &branches {

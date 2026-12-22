@@ -170,7 +170,7 @@ Lines are compared by path, side and text key, never by number: a rebase that on
 
 ## Verbs
 
-Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui` and `hub proxy` takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
+Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui`, `pr-words` and `hub proxy` takes `--json` (one JSON value on stdout, the same data the text shows). Status: **built** (on main, tested), **partial**, **in review**, **not built**.
 
 | verb | what it does | status |
 |---|---|---|
@@ -180,6 +180,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui` and `hub proxy` t
 | <img src="../assets/verb-ice.png" alt="cake ice: the cake mascot in sunglasses among ice crystals, with a green check mark" width="110"><br>`ice`, `ice --check` | prove the cut lossless, write `cake.lock`; `--check` is read-only and fails unless iced and `cake.lock` matches; a wip that is the lock's recorded wip plus commits touching only `[fridge] never` paths (the lock committed on top of the wip it names) passes and prints `lock iced on <sha>; later commits touch only never paths` (with `--github-repo o/r --open pulls.json [--stacks stacks.json]` also if GitHub drifted from what cake derives) | built |
 | <img src="../assets/verb-show.png" alt="cake show: the cake mascot reading a map of a branching diagram" width="110"> <img src="../assets/verb-fridge.png" alt="cake fridge: the cake mascot resting beside an open fridge holding two slices" width="110"><br>`crumbs`, `fridge`, `list`, `show` | unclaimed hunks; the fridge and why; every hunk with its id; the whole cake | built |
 | <img src="../assets/verb-move.png" alt="cake move: the cake mascot pushing a purple block marked with a right arrow" width="110"><br>`move <path#id> <slice\|fridge>` | send one hunk elsewhere; re-ices, leaves the plan alone if the result is not iced (comments in the plan are not kept) | built |
+| `pr-words BODY.json --issuer URI --issuer-type human\|ai [--apply]` | check a slice's typed words and show the title and commit message they give; `--apply` adds the record to its `.qual` file (derived-prs.md, "Typed words") | built |
 | `deps` | what a slice needs from a later one, and the `move` that fixes it | built |
 | `select <name>` | read-only: a named selector's spans, then each changed line inside them (`path:-N`, `path:+N`) with its text; an empty selection is shown and exits 0 (see "Named selectors") | built |
 | `red <kind> <loc> <msg> [--selector <name>]` | record what must become true before the code exists (qualifier.md): `qualifier record` in a temporary worktree of the base branch (`--base`, else the plan's `[meta] base`, else `main`), then one local commit onto it holding the `.qual` alone; `--selector` writes `cake/selectors/<name>.toml` into the same commit, empty at the base (see "Writing a selector with `cake red`"). Never pushes (cake#178) | built |

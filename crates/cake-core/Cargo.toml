@@ -9,9 +9,13 @@ license.workspace = true
 anyhow.workspace = true
 gix = { workspace = true, features = ["blocking-http-transport-curl-openssl"] }
 thiserror = "2"
+blake3 = "1"
 ast-grep-core.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false }
 regex = "1"
+# the types of schema/*.json, made when cake is built; regress checks their patterns
+regress = "0.12"
+typify-macro = "=0.8.0"
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true

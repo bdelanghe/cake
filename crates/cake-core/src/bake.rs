@@ -52,18 +52,31 @@ pub fn message(title: &str, prose: Option<&str>, slice: &str) -> String {
 
 /// A slice commit's message, derived from its intent records ([`crate::qual::for_slice`] over the
 /// files `parent..tree` changes): the first intent's summary, then its detail. A slice with no
-/// intent record has no derived text, so its subject is its id: it is held, never served.
+/// intent record has no derived text, so its subject is its id: it is held, never served. With a
+/// `house` ([`crate::words`]) it is the checked words the pull request has, or the id when held.
 fn derived_message(
     repo: &Path,
     parent: &str,
     tree: &str,
     slice: &str,
     records: &[crate::qual::Record],
+    house: Option<&crate::words::House>,
 ) -> Result<String> {
-    let files: Vec<String> = git(repo, &["diff", "--name-only", parent, tree], &[], None)?
+    // with a house, the files as `derive::facts` lists them: both sides of a rename
+    let mut diff = vec!["diff", "--name-only", parent, tree];
+    if house.is_some() {
+        diff.insert(1, "--no-renames");
+    }
+    let files: Vec<String> = git(repo, &diff, &[], None)?
         .lines()
         .map(str::to_string)
         .collect();
+    if let Some(h) = house {
+        return Ok(match h.pinned(repo, slice, &files, records) {
+            Ok((t, _)) => message(&t.title, Some(&t.commit()), slice),
+            Err(_) => message(slice, None, slice),
+        });
+    }
     let (intents, _) = crate::qual::for_slice(slice, &files, records);
     crate::qual::verify_pins(repo, &crate::qual::pins(&intents[..intents.len().min(1)]))?;
     Ok(match intents.first() {
@@ -138,6 +151,7 @@ pub fn bake_report(
     let parents = cut.parents();
     // the commit messages are the slices' intent records, read from the wip as `serve pr` does
     let records = crate::qual::read(repo, wip)?;
+    let house = crate::words::House::read(repo, base, wip)?;
     let mut out: Vec<Baked> = vec![];
     // a slice's own tree: the base plus its chain's hunks (one chain: ice's cumulative step tree);
     // a slice that is a commit: that commit's tree (the lock's step)
@@ -226,7 +240,7 @@ pub fn bake_report(
                 markers.join("; ")
             ));
         }
-        let msg = derived_message(repo, &parent, &tree, &s.id, &records)?;
+        let msg = derived_message(repo, &parent, &tree, &s.id, &records, house.as_ref())?;
         let commit = git(
             repo,
             &[

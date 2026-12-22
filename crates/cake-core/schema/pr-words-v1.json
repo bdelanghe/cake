@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://idem.is/schema/bdelanghe/cake/pr-words/v1",
+  "title": "PrWords",
+  "description": "The words of one pull request, for the intent they speak for. The body of a Qualifier record.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["change", "scope", "title", "why", "references"],
+  "properties": {
+    "change": {
+      "type": "string",
+      "enum": ["feat", "fix", "docs", "refactor", "perf", "test", "build", "ci", "chore", "revert"]
+    },
+    "scope": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$", "maxLength": 30 },
+    "title": { "type": "string", "pattern": "^[a-z0-9][^\\r\\n]*[^.\\s]$", "maxLength": 72 },
+    "why": { "type": "string", "pattern": "^\\S[^\\r\\n]*$", "minLength": 20, "maxLength": 600 },
+    "checks": {
+      "description": "commands a reader can run; named, never claimed as passed",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[^`\\r\\n]+$", "maxLength": 200 }
+    },
+    "references": { "description": "the intent's id", "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "supersedes": { "description": "the words record this replaces", "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

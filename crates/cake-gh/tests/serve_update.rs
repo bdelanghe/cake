@@ -570,3 +570,26 @@ fn a_ready_pr_whose_derived_title_and_body_changed_is_patched_in_the_same_order(
     assert!(fields.contains(&"title") && fields.contains(&"body"), "{fields:?}");
     assert!(!fields.contains(&"draft"), "{fields:?}");
 }
+
+/// Typed words (`cake_core::words`): a person's ticks and the stack line's numbers are no
+/// difference; any other edit is one, and is named.
+#[test]
+fn a_tick_is_kept_and_an_edit_is_seen() {
+    let mut f = Fake::default();
+    f.run(&plan_pr(&chain(&["a"]), "o/r").unwrap()).unwrap();
+    let mut ws = wants(&chain(&["a"])).unwrap();
+    let mut open = state(&mut f).0;
+    let (w, p) = (&mut ws.list[0], &mut open[0]);
+    (w.title, w.commit) = ("feat(a): add a".into(), Some("It was missing.".into()));
+    w.body = "It was missing.\n\n- [ ] signed\n\nStack: on `main`.\n".into();
+    (p.title, p.body) = (w.title.clone(), w.body.replace("[ ]", "[x]").replace('\n', "\r\n"));
+    let texts = |ws: &_, open: &[Pr]| {
+        let u = plan_update_with(ws, "o/r", open, &[]).unwrap();
+        u.requests.iter().filter(|r| r.method == "PATCH" && !r.body["body"].is_null()).count()
+    };
+    assert_eq!((cake_gh::hand_edits(&ws.list[0], &open[0]), texts(&ws, &open)), (vec![], 0));
+    open[0].body = open[0].body.replace("missing", "gone");
+    assert_eq!((cake_gh::hand_edits(&ws.list[0], &open[0]), texts(&ws, &open)), (vec!["description"], 1));
+    open[0].title = "my words".into();
+    assert_eq!(cake_gh::hand_edits(&ws.list[0], &open[0]), ["title", "description"]);
+}

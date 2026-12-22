@@ -773,7 +773,7 @@ pub fn shop_of(
 }
 
 /// Unix seconds as GitHub writes a moment: `YYYY-MM-DDTHH:MM:SSZ`.
-fn iso_second(unix: u64) -> String {
+pub fn iso_second(unix: u64) -> String {
     format!("{}T{:02}:{:02}:{:02}Z", iso_day(unix), unix % 86400 / 3600, unix % 3600 / 60, unix % 60)
 }
 

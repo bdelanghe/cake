@@ -394,6 +394,135 @@ fn an_agent_written_signature_file_lands_nothing() {
     assert_eq!(merges(&w), 0);
 }
 
+fn git(d: &Path, args: &[&str]) -> String {
+    let o = Command::new("git").arg("-C").arg(d).args(args).output().unwrap();
+    assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+    String::from_utf8(o.stdout).unwrap()
+}
+
+/// [`world`] whose repository asks for typed words (`cake_core::words`), with an intent, its words and a
+/// template box; its pull request says what cake derives.
+fn typed_world(repo: &str) -> World {
+    use serde_json::json;
+    let w = world_at(repo);
+    let put = |name: &str, text: &str| {
+        std::fs::create_dir_all(w.dir.join(name).parent().unwrap()).unwrap();
+        std::fs::write(w.dir.join(name), text).unwrap();
+    };
+    git(&w.dir, &["init", "-q", "-b", "main"]);
+    git(&w.dir, &["config", "user.email", "t@example.com"]);
+    git(&w.dir, &["config", "user.name", "t"]);
+    put("a.txt", "one\n");
+    put(".github/pull_request_template.md", "- [ ] signed\n");
+    git(&w.dir, &["add", "a.txt", ".github"]);
+    git(&w.dir, &["commit", "-qm", "base"]);
+    git(&w.dir, &["checkout", "-qb", "wip"]);
+    put("a.txt", "two\n");
+    put("cake/live/pr-text.toml", "record = \"pr-words/v1\"\n");
+    let mut intent = json!({"metabox": "1", "type": "annotation", "subject": "a.txt", "issuer": "mailto:t@example.com",
+        "created_at": "2026-12-02T00:00:00Z", "body": {"kind": "intent", "summary": "the list shows ten rows"}});
+    intent["id"] = json!(cake_core::words::record_id(&intent));
+    put(".qual", &intent.to_string());
+    let words = json!({"change": "feat", "scope": "list", "title": "shorten the list",
+        "why": "The list ran off the page.", "references": intent["id"]});
+    put("words.json", &words.to_string());
+    put("t.toml", "agent_names = [\"orrery\"]\n");
+    put("plan.toml", "[meta]\nbase='main'\n[[slice]]\nid='one'\ntake=['a.txt']\n[fridge]\ntake=[]\nnever=['.qual','cake/live/**']\n");
+    let add = ["pr-words", "words.json", "--issuer", "mailto:t@example.com", "--targets", "t.toml", "--apply"];
+    // who wrote it is said: left out or unknown, nothing is written
+    let kinds: [&[&str]; 3] = [&[], &["--issuer-type"], &["--issuer-type", "robot"]];
+    for kind in kinds {
+        let o = cake(&w, &[&add[..], kind].concat());
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("--issuer-type human|ai"), "{kind:?}");
+        assert_eq!(std::fs::read_to_string(w.dir.join(".qual")).unwrap(), intent.to_string());
+    }
+    let o = cake(&w, &[&add[..], &["--issuer-type", "ai"]].concat());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    git(&w.dir, &["add", "a.txt", ".qual", "cake"]);
+    git(&w.dir, &["commit", "-qm", "wip"]);
+    let text = derived(&w);
+    says(&w, text["title"].as_str().unwrap(), text["body"].as_str().unwrap());
+    w
+}
+
+fn cake(w: &World, args: &[&str]) -> std::process::Output {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_cake"));
+    c.current_dir(&w.dir).env("XDG_STATE_HOME", w.dir.join("xdg-state")).env("CAKE_GH", &w.gh);
+    c.args(args).output().unwrap()
+}
+
+const SERVE: [&str; 9] = ["serve", "pr", "--github-repo", "o/r", "--plan", "plan.toml", "--wip", "wip", "--targets"];
+
+/// What cake derives for the one slice.
+fn derived(w: &World) -> serde_json::Value {
+    let o = cake(w, &[&SERVE[..], &["t.toml", "--dry-run", "--json"]].concat());
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()["bodies"][0].clone()
+}
+
+/// The pull request on GitHub has this title and description.
+fn says(w: &World, title: &str, body: &str) {
+    let mut pr: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(w.dir.join("pr.json")).unwrap()).unwrap();
+    (pr["title"], pr["body"]) = (title.into(), body.into());
+    std::fs::write(w.dir.join("pulls.json"), format!("[{pr}]")).unwrap();
+    std::fs::write(w.dir.join("pr.json"), pr.to_string()).unwrap();
+}
+
+const TYPED: [&str; 4] = ["--wip", "wip", "--targets", "t.toml"];
+
+#[test]
+fn the_pull_request_the_slices_commit_and_the_squash_say_the_same_checked_words() {
+    let w = typed_world("o/r");
+    let text = derived(&w);
+    assert_eq!(text["title"], "feat(list): shorten the list");
+    assert!(text["body"].as_str().unwrap().contains("\n\n- [ ] signed\n\n"), "{text}");
+    // the dry run shows the object they are views of, canonical, and that text's hash
+    let canon = text["pull_request_canonical"].as_str().unwrap();
+    assert_eq!(canon, cake_core::words::canonical(&text["pull_request"]));
+    assert_eq!(text["pull_request_sha256"], cake_core::pins::sha256(canon));
+    let o = cake(&w, &[&SERVE[..], &["t.toml", "--dry-run"]].concat());
+    let said = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(said.contains(&format!("pull request one: sha256 {}\n{canon}\n", cake_core::pins::sha256(canon))), "{said}");
+    let words = "The list ran off the page.\n\nthe list shows ten rows.";
+    let o = cake(&w, &["bake", "--apply", "--plan", "plan.toml", "--wip", "wip", "--targets", "t.toml"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let slice = git(&w.dir, &["log", "-1", "--format=%B", "cake/one"]);
+    assert_eq!(slice.trim_end(), format!("feat(list): shorten the list\n\n{words}\n\nCake-Slice: one"));
+    // a person ticked the box: it lands, and the squash does not say so
+    says(&w, "feat(list): shorten the list", &text["body"].as_str().unwrap().replace("[ ]", "[x]"));
+    let o = land_signing_with(&w, "o/r", &[], &TYPED);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let sent: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(w.dir.join("merge-body.json")).unwrap()).unwrap();
+    assert_eq!(sent["commit_title"], "feat(list): shorten the list (#2)");
+    assert_eq!(sent["commit_message"], words);
+}
+
+#[test]
+fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
+    let w = typed_world("o/r");
+    let body = derived(&w)["body"].as_str().unwrap().to_string();
+    let refused = |o: std::process::Output, says: &str| {
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && err.contains(says), "{says}: {err}");
+        let log = std::fs::read_to_string(&w.log).unwrap_or_default();
+        assert!(!["POST", "PUT", "PATCH"].iter().any(|m| log.contains(&format!("-X {m}"))), "{log}");
+    };
+    // the stand-in GitHub has no labels
+    refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh"]].concat()), "has no `cake` label");
+    refused(land_signing_with(&w, "o/r", &[], &["--wip", "main"]), "derived from typed words");
+    std::fs::write(w.dir.join("none.toml"), "").unwrap();
+    refused(land_signing_with(&w, "o/r", &[], &["--wip", "wip", "--targets", "none.toml"]), "no agent names");
+    std::fs::write(w.dir.join("named.toml"), "agent_names = [\"page\"]\n").unwrap();
+    refused(land_signing_with(&w, "o/r", &[], &["--wip", "wip", "--targets", "named.toml"]), "its words name an agent");
+    refused(cake(&w, &["bake", "--apply", "--plan", "plan.toml", "--wip", "wip", "--targets", "named.toml"]), "no branch was written");
+    refused(cake(&w, &["plate", "one", "--plan", "plan.toml", "--wip", "wip", "--targets", "named.toml"]), "not plated");
+    says(&w, "feat(list): shorten the list", &body.replace("ran off", "fell off"));
+    refused(cake(&w, &[&SERVE[..], &["t.toml", "--github", "gh", "--update"]].concat()), "then send with --expect-plan");
+    refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
+}
+
 /// With test keys standing in for Bobby's (a `test-signers` build; the packaged binary has only
 /// his real key): the whole path, signature to merge.
 #[cfg(feature = "test-signers")]
@@ -428,6 +557,21 @@ mod signed {
         // the squash commit's message names the signature, and carries no passkey notice
         let sent = std::fs::read_to_string(w.dir.join("merge-body.json")).unwrap();
         assert!(sent.contains("Landed by cake land on Bobby's touch-id signature") && !sent.contains("NOTICE"), "{sent}");
+    }
+
+    /// Typed words: the signing notice follows the checked words, and names no private path.
+    #[test]
+    fn the_signing_notice_is_kept_after_typed_words() {
+        let w = typed_world("empathic/toolpath");
+        let (s, root) = (signer(&w, &ROOT), testkey::spki(&ROOT));
+        let env = [("CAKE_SE_SIGNER", s.as_str()), ("CAKE_TEST_ROOT_SPKI", root.as_str())];
+        let o = land_signing_with(&w, "empathic/toolpath", &env, &TYPED);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let sent: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(w.dir.join("merge-body.json")).unwrap()).unwrap();
+        let msg = sent["commit_message"].as_str().unwrap();
+        let notice = "The list ran off the page.\n\nthe list shows ten rows.\n\nLanded by cake land on Bobby's touch-id signature ";
+        assert!(msg.starts_with(notice) && msg.ends_with("Audit: cake's audit log."), "{msg}");
     }
 
     /// `sha` pins the head, not the base: a base changed in the moment between cake's last look

@@ -195,6 +195,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -289,10 +302,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ast-grep-core",
+ "blake3",
  "gix",
  "gix-pack",
  "pulldown-cmark",
  "regex",
+ "regress",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -310,6 +325,7 @@ dependencies = [
  "tree-sitter-svelte-ng",
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
+ "typify-macro",
 ]
 
 [[package]]
@@ -426,6 +442,15 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
 
 [[package]]
 name = "core-foundation-sys"
