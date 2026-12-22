@@ -29,9 +29,11 @@ mod object {
 pub use object::PullRequest;
 pub use record::PrWords;
 
-/// Where cake's schemas are named. A record's type is hashed into its id, so once a real record
-/// exists this never changes.
+/// Where cake's schemas are named: the full form, for a schema's own `$id`.
 const SCHEMAS: &str = "https://idem.is/schema/bdelanghe/cake/";
+/// The same place in the short form, for a record's type: a qual never holds an `https://idem.is`
+/// URL. The type is hashed into the record's id, so once a real record exists this never changes.
+const TYPES: &str = "idem:schema/bdelanghe/cake/";
 const WORDS_V1: &str = "pr-words/v1";
 /// The file that asks for this, beside the plan: `record = "pr-words/v1"`.
 pub const CONFIG: &str = "cake/live/pr-text.toml";
@@ -51,7 +53,7 @@ pub fn opted(repo: &Path, wip: &str) -> Result<bool> {
 
 /// The type of a words record.
 pub fn record_type() -> String {
-    format!("{SCHEMAS}{WORDS_V1}")
+    format!("{TYPES}{WORDS_V1}")
 }
 
 /// `v` as JSON with every object's keys sorted and no spaces. With ASCII keys and no numbers this is
@@ -237,7 +239,8 @@ impl House {
         if kind.is_empty() {
             return self.bad.push((None, format!("{at} has no type")));
         }
-        if !kind.starts_with(&format!("{SCHEMAS}pr-words/")) {
+        let long = kind.starts_with(&format!("{SCHEMAS}pr-words/"));
+        if !long && !kind.starts_with(&format!("{TYPES}pr-words/")) {
             // an intent's words name it by id, so its id must be its contents' (a record with a span
             // is hashed with more than its line, and is left to Qualifier)
             if body["kind"] == "intent" && body.get("span").is_none() && record_id(&v) != id {
@@ -247,7 +250,9 @@ impl House {
         }
         let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|e| safe::shown(&e.to_string()));
         let extra = v.as_object().is_some_and(|m| m.keys().any(|k| !ENVELOPE.contains(&k.as_str())));
-        let why = if kind != record_type() {
+        let why = if long {
+            Some(format!("its type must be the short form, `{}`", record_type()))
+        } else if kind != record_type() {
             Some("a version of pr-words this cake does not know".to_string())
         } else if extra {
             Some("a field its id does not cover".to_string())
@@ -448,7 +453,7 @@ mod tests {
 
     // their ids, and the object's hash below, were made by another program than cake
     const INTENT: &str = r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"mailto:t@example.com","issuer_type":"human","created_at":"2026-12-02T00:00:00Z","id":"04d90161c624d265a2f06584cad48111bcc63180681f27dfb179b631388c2f58","body":{"kind":"intent","summary":"the list shows ten rows","tags":["change:feat"]}}"#;
-    const WORDS: &str = r#"{"metabox":"1","type":"https://idem.is/schema/bdelanghe/cake/pr-words/v1","subject":"a.txt","issuer":"mailto:t@example.com","issuer_type":"human","created_at":"2026-12-02T00:00:00Z","id":"8dae1b93f95b8092e7146865d70526910abf746289d4721aaa704016ae08e081","body":{"change":"feat","checks":["just list"],"references":"04d90161c624d265a2f06584cad48111bcc63180681f27dfb179b631388c2f58","scope":"list","title":"shorten the list","why":"The list ran off the page."}}"#;
+    const WORDS: &str = r#"{"metabox":"1","type":"idem:schema/bdelanghe/cake/pr-words/v1","subject":"a.txt","issuer":"mailto:t@example.com","issuer_type":"human","created_at":"2026-12-02T00:00:00Z","id":"f6ed50ac2b79e2a7b7f1671afc18ec1e8e715932d8d93e74cb5691af196451b9","body":{"change":"feat","checks":["just list"],"references":"04d90161c624d265a2f06584cad48111bcc63180681f27dfb179b631388c2f58","scope":"list","title":"shorten the list","why":"The list ran off the page."}}"#;
 
     fn house(lines: &[&str], template: &str) -> House {
         House::load("record = \"pr-words/v1\"\n", &[(".qual".into(), lines.join("\n"))], template)
@@ -482,13 +487,13 @@ mod tests {
         let place = Place { n: 1, m: 1, into: "main".into(), above: None };
         let o = house(&[], "<!-- - [x] no -->\n# Ask\n- [ ] signed\n").pull_request("one", &t, &place).unwrap();
         let sum = crate::pins::sha256(&canonical(&o));
-        assert_eq!(sum, "33a3945e95874be927b63df67652bfd0b8380ed0b8c1db1358d79670c7380d4c");
+        assert_eq!(sum, "e313e7248e58e6a7173505be3a288abd5b1db2be08c3070a095f3c6345f91711");
         assert_eq!(t.commit(), "The list ran off the page.\n\nthe list shows ten rows.");
         assert_eq!(
             description(&o),
             "## Why\n\nThe list ran off the page.\n\n## What changes\n\nthe list shows ten rows.\n\n\
              Checks it names (cake did not run them):\n\n- `just list`\n\n- [ ] signed\n\n\
-             Stack: on `main`.\n\nRecords: intent 04d90161, words 8dae1b93\n"
+             Stack: on `main`.\n\nRecords: intent 04d90161, words f6ed50ac\n"
         );
     }
 
@@ -518,6 +523,7 @@ mod tests {
             (vec![INTENT.replace("ten rows", "six rows"), WORDS.into()], "the intent's id is not its contents'"),
             (vec![INTENT.into(), WORDS.into(), w("scope", "page")], "2 live words records"),
             (vec![INTENT.into(), WORDS.replace("/v1\"", "/v2\"")], "a version of pr-words this cake does not know"),
+            (vec![INTENT.into(), WORDS.replace(TYPES, SCHEMAS)], "`idem:schema/bdelanghe/cake/pr-words/v1`"),
             (vec![INTENT.into()], "its intent 04d90161 has no words record"),
             // `qualifier compact --snapshot` keeps the words and not the intent
             (vec![WORDS.into()], "`qualifier compact --snapshot` folded it away"),
