@@ -54,6 +54,7 @@ A repository can ask for more: a title, a reason and a commit message that are c
 - **cake never ticks a box.** A person's tick is not a difference. When other text must change, the dry run says which ticks would be cleared, and the send needs `--expect-plan` with the hash the dry run printed.
 - **A landing** stops when the title or description on GitHub was edited, or when the wip does not have the slice. If neither the wip nor its base asks for typed words, cake asks GitHub for `cake/pr-text.toml` on the trunk. If it is there, land from the slice's stood wip. If GitHub does not say, nothing lands: try again. The signing notice is added after the checked words; an approval note stays in the audit log.
 - **The stack line** may name other pull requests than cake sent, because they change as the stack lands. Any other text in it is an edit.
+- **An app's footer** (`<!-- NAME:footer -->` to the end) is not compared. One with a closing keyword before an issue number stops the landing.
 - **The `cake` label** must exist in the repository. cake does not make it: a send without it stops before anything is sent.
 - `cake watch` does not serve such a repository: a person serves each pull request.
 - **This guards `cake land` only.** GitHub's own merge button, `land --prs` and `land --queue` do not read the words.

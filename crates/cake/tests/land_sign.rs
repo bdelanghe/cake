@@ -527,8 +527,14 @@ fn typed_words_send_nothing_when_edited_unchecked_or_without_the_label() {
     let stack = body.lines().find(|l| l.starts_with("Stack: ")).unwrap();
     says(&w, "feat(list): shorten the list", &body.replace(stack, "Stack: closes #12"));
     refused(land_signing_with(&w, "o/r", &[], &TYPED), "its description on GitHub is not what its records say");
-    // the stack moved under it since cake sent it
-    says(&w, "feat(list): shorten the list", &body.replace(stack, "Stack: on #9, under #12."));
+    // an app's footer is not compared, and may not close an issue
+    let footer = |text: &str| format!("{body}\n<!-- app:footer -->\n{text}\n<!-- /app:footer -->");
+    says(&w, "feat(list): shorten the list", &footer("Closes #4321"));
+    let o = land_signing_with(&w, "o/r", &[], &TYPED);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("4321"), "the refusal prints the text");
+    refused(o, "app footer has a closing keyword before an issue number");
+    // any other footer lands, and so does a stack that moved since cake sent the line
+    says(&w, "feat(list): shorten the list", &footer("Preview of #4321").replace(stack, "Stack: on #9, under #12."));
     let o = land_signing_with(&w, "o/r", &[], &TYPED);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }

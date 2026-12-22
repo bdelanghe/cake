@@ -3063,6 +3063,10 @@ fn main() -> Result<()> {
                         Some(format!("this wip does not have slice {}; land it from its wip", w.slice))
                     }
                     Some(why) => Some(format!("held: {why}")),
+                    // an app's footer is no edit, but GitHub acts on it as on the rest
+                    None if cake_core::safe::acts(cake_gh::app_footer(&p.body).1).contains(&cake_core::safe::CLOSES) => {
+                        Some(format!("its description's app footer has {}", cake_core::safe::CLOSES))
+                    }
                     None if edits.is_empty() => None,
                     None => Some(format!(
                         "its {} on GitHub is not what its records say (`cake serve pr --update --dry-run` shows both)",

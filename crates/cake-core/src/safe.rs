@@ -11,6 +11,9 @@ fn regex(s: &str) -> Regex {
     Regex::new(s).expect("a pattern written here compiles")
 }
 
+/// [`acts`]' name for text that closes an issue when its pull request lands.
+pub const CLOSES: &str = "a closing keyword before an issue number";
+
 /// What GitHub acts on, whoever wrote it.
 static ACTS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
     [
@@ -19,7 +22,7 @@ static ACTS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
         // `#12`, `GH-12`, `owner/repo#12` or its address
         (
             regex(r"(?i)(?:^|[^A-Za-z0-9])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:#\d|[\s:*_~`()\[\]]+(?:(?:[\w.-]+/[\w.-]+)?#\d|gh-\d|https?://\S+/(?:issues|pull)/\d))"),
-            "a closing keyword before an issue number",
+            CLOSES,
         ),
         (regex(r"\[[xX]\]"), "a ticked checkbox"),
         (
