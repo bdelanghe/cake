@@ -114,6 +114,12 @@ pub struct Want {
     pub above: Option<String>,
     /// The full `record-id@commit-id` pairs for the quals used to derive the title and body.
     pub pins: Vec<String>,
+    /// In a repository with typed words (`cake_core::words`): the squash commit's message, and the
+    /// checked pull request the title and body are views of.
+    pub commit: Option<String>,
+    pub object: Option<Value>,
+    /// There too: why the slice is held.
+    pub held: Option<String>,
 }
 
 /// Every slice's PR in order, and the chains (indexes into `list`, bottom to top).
@@ -180,6 +186,9 @@ pub fn wants(cut: &Cut) -> Result<Wants> {
             m: 1,
             above: None,
             pins: vec![],
+            commit: None,
+            object: None,
+            held: None,
         });
     }
     for c in &chains {
@@ -486,6 +495,10 @@ pub fn plan_update_with(
             ("title", &p.title, &w.title),
             ("body", gh_body, &w.body),
         ] {
+            // a person's ticks are theirs: alone, they are not a difference
+            if field == "body" && w.commit.is_some() && plain(github) == cake.trim_end() {
+                continue;
+            }
             if github.trim_end() != cake.trim_end() {
                 let sent = if field == "body" && !footer.is_empty() {
                     format!("{}\n\n{footer}", cake.trim_end())
@@ -636,6 +649,27 @@ pub fn app_footer(body: &str) -> (&str, &str) {
         Some(open) => (&body[..open], &body[open..]),
         None => (body, ""),
     }
+}
+
+/// A live body as cake would have derived it: no app footer, no ticks, plain line ends.
+fn plain(body: &str) -> String {
+    let b = app_footer(body).0.replace("\r\n", "\n");
+    b.replace("[x] ", "[ ] ").replace("[X] ", "[ ] ").trim_end().to_string()
+}
+
+/// Which of `p`'s title and description say something `w` does not. A tick and the stack line's
+/// numbers are not differences.
+pub fn hand_edits(w: &Want, p: &Pr) -> Vec<&'static str> {
+    let text = |b: &str| {
+        let mut b = plain(b);
+        if let Some(line) = stack_line_range(&b) {
+            b.replace_range(line, "Stack");
+        }
+        b
+    };
+    let title = (p.title != w.title).then_some("title");
+    let body = (text(&p.body) != text(&w.body)).then_some("description");
+    title.into_iter().chain(body).collect()
 }
 
 fn stack_line_range(body: &str) -> Option<std::ops::Range<usize>> {

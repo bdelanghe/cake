@@ -41,6 +41,21 @@ clax, changeling and home must make this move before they take a cake with the r
 
 A plan that is still pinned (`cake plate`) sees its PR bodies change once, because the body now comes from the records. Unpin, serve, and pin again.
 
+## Typed words
+
+A repository can ask for more: a title, a reason and a commit message that are checked before anything is sent. It asks with a file on its wip, `cake/live/pr-text.toml`, that says exactly `record = "pr-words/v1"`. Without that file nothing changes. Keep the file in the fridge or in a slice, like any other.
+
+- **The words** are a Qualifier record whose type is `pr-words/v1` in cake's namespace (`cake_core::words`; the schema is `crates/cake-core/schema/pr-words-v1.json`): `change`, `scope`, `title`, `why`, optional `checks`, and `references`, the id of the intent they speak for. New words name the old in `supersedes`.
+- **To write one:** `cake pr-words BODY.json --issuer URI` checks it and shows what it gives; `--apply` adds the line to the `.qual` file that has the intent.
+- **One object** is made from the words, the intent's summary, the stack position and the unticked boxes of the base's pull request template (`pull-request-v1.json`). The description, the slice's commit and the squash commit are views of it. `serve pr --dry-run --json` shows it as `pull_request`.
+- **Text is refused, never rewritten:** mentions, closing keywords, HTML, links, boxes, invisible characters, private paths, and the names in `agent_names`, a list at the top of the operator's targets file (`--targets`). With no such list every slice is held.
+- **A slice is held, with the reason on stderr,** when its words are missing, doubled or malformed, when a `.qual` line cannot be read, or when the template has a ticked box. `qualifier compact --snapshot` folds the intent away and leaves its words: record the intent again, then its words.
+- **A held slice** is not plated, served or landed, and `bake --apply` writes no branch.
+- **cake never ticks a box.** A person's tick is not a difference. When other text must change, the dry run says which ticks would be cleared, and the send needs `--expect-plan` with the hash the dry run printed.
+- **A landing** stops when the title or description on GitHub was edited. The signing notice is added after the checked words; an approval note stays in the audit log.
+- **The `cake` label** must exist in the repository. cake does not make it: a send without it stops before anything is sent.
+- `cake watch` does not serve such a repository: a person serves each pull request. `land --prs` and `land --queue` do not read the words.
+
 ## Every qual is cited pinned
 
 A derivation cites each qual it reads as a pair: the record's id and the full 40-hex id of the commit that wrote the record's line (`git blame` over the wip's `.qual` files; `cake_core::qual::read`). The pair is part of the render inputs (`Fields::inputs` hashes each record with its commit), and `serve pr --dry-run --json` lists each slice's pins beside its body. The body shows the first intent's record id, abbreviated to eight characters, and never the commit: amending the wip rewrites the commit that wrote a record, and a body that named it would change what an already signed order sends. A wip commit that leaves the record's line alone leaves its pin alone.

@@ -334,15 +334,25 @@ fn land_chain(
         open.iter()
             .find(|p| p.head == wants.list[i].head && p.state == "open")
     }));
-    let request = target.map(|p| Request {
-        method: "PUT".into(),
-        path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
-        body: if accepted.is_empty() {
+    let request = target.map(|p| {
+        let mut body = if accepted.is_empty() {
             json!({ "merge_method": "squash", "sha": p.head_sha })
         } else {
             json!({ "merge_method": "squash", "sha": p.head_sha, "bypass_rules": true })
-        },
-        slice: None,
+        };
+        // derived text: the squash says the checked words, whatever the repository's squash
+        // setting would have put there
+        let w = chain.first().map(|&i| &wants.list[i]);
+        if let Some((w, commit)) = w.and_then(|w| Some((w, w.commit.as_ref()?))) {
+            body["commit_title"] = json!(format!("{} (#{})", w.title, p.number));
+            body["commit_message"] = json!(commit);
+        }
+        Request {
+            method: "PUT".into(),
+            path: format!("/repos/{repo}/pulls/{}/merge-async", p.number),
+            body,
+            slice: None,
+        }
     });
     Ok(Landing { steps, request })
 }

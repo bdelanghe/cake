@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://idem.is/schema/bdelanghe/cake/pull-request/v1",
+  "title": "PullRequest",
+  "description": "One checked pull request. Its title, description and commit messages are views of it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "title", "why", "summary", "checks", "boxes", "labels", "stack", "slice", "intent", "words"],
+  "properties": {
+    "schema": { "type": "string" },
+    "title": { "type": "string", "pattern": "^[a-z]+\\([a-z0-9][a-z0-9-]*\\): [^\\r\\n]+$" },
+    "why": { "type": "string", "pattern": "^\\S[^\\r\\n]*$" },
+    "summary": { "type": "string", "pattern": "^\\S[^\\r\\n]*$" },
+    "checks": { "type": "array", "items": { "type": "string" } },
+    "boxes": {
+      "description": "the repository's own template boxes, never ticked",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^\\s*[-*+] \\[ \\] " }
+    },
+    "labels": { "type": "array", "items": { "type": "string" } },
+    "stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["into"],
+      "properties": { "into": { "type": "string" }, "above": { "type": "string" } }
+    },
+    "slice": { "type": "string" },
+    "intent": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "words": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

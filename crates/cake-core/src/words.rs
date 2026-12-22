@@ -1,0 +1,552 @@
+//! Pull request text from a typed record. A `pr-words` record holds the words of one pull request and
+//! names the intent they speak for; with that intent, the slice's place in its stack and the
+//! repository's own template boxes it makes one checked [`PullRequest`], and the title, the description
+//! and the commit messages are views of it. Text that may not be public is refused, never rewritten.
+//!
+//! A repository asks for this with [`CONFIG`] on its wip; one without it is served as before.
+//! `docs/derived-prs.md` has the rules.
+
+use std::path::Path;
+use std::sync::LazyLock;
+
+use anyhow::Result;
+use regex::Regex;
+use serde_json::{Value, json};
+
+use crate::derive::Place;
+use crate::qual::{Pin, Record};
+use crate::{safe, tree::git};
+
+/// The types of both schemas, made when cake is built.
+#[allow(clippy::all, dead_code)]
+mod record {
+    typify_macro::import_types!(schema = "schema/pr-words-v1.json");
+}
+#[allow(clippy::all, dead_code)]
+mod object {
+    typify_macro::import_types!(schema = "schema/pull-request-v1.json");
+}
+pub use object::PullRequest;
+pub use record::PrWords;
+
+/// Where cake's schemas are named. A record's type is hashed into its id, so once a real record
+/// exists this never changes.
+const SCHEMAS: &str = "https://idem.is/schema/bdelanghe/cake/";
+const WORDS_V1: &str = "pr-words/v1";
+/// The file that asks for this, beside the plan: `record = "pr-words/v1"`.
+pub const CONFIG: &str = "cake/live/pr-text.toml";
+
+/// How a description's last line starts: landing knows typed words by it.
+pub const RECORDS: &str = "Records: intent ";
+
+/// Qualifier's envelope, in the order an id hashes it.
+const ENVELOPE: [&str; 8] =
+    ["metabox", "type", "subject", "issuer", "issuer_type", "created_at", "id", "body"];
+
+/// Whether the wip has [`CONFIG`].
+pub fn opted(repo: &Path, wip: &str) -> Result<bool> {
+    let there = git(repo, &["ls-tree", "--full-tree", "--name-only", wip, "--", CONFIG], &[], None)?;
+    Ok(!there.trim().is_empty())
+}
+
+/// The type of a words record.
+pub fn record_type() -> String {
+    format!("{SCHEMAS}{WORDS_V1}")
+}
+
+/// `v` as JSON with every object's keys sorted and no spaces. With ASCII keys and no numbers this is
+/// RFC 8785.
+pub fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            let of = |k: &String| format!("{}:{}", json!(k), canonical(&m[k]));
+            format!("{{{}}}", keys.into_iter().map(of).collect::<Vec<_>>().join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        _ => v.to_string(),
+    }
+}
+
+/// A record's line in Qualifier's own form, carrying `id`.
+fn line(v: &Value, id: &str) -> String {
+    let of = |k: &&str| match *k {
+        "id" => Some(format!("\"id\":{}", json!(id))),
+        k => v.get(k).map(|x| format!("\"{k}\":{}", canonical(x))),
+    };
+    format!("{{{}}}", ENVELOPE.iter().filter_map(of).collect::<Vec<_>>().join(","))
+}
+
+/// A record's id as Qualifier makes it: BLAKE3 of its line with the id empty.
+pub fn record_id(v: &Value) -> String {
+    blake3::hash(line(v, "").as_bytes()).to_hex().to_string()
+}
+
+/// A new words record's line. `body` is checked by [`House::load`], as every record is.
+pub fn new_line(subject: &str, issuer: &str, issuer_type: &str, created_at: &str, body: &Value) -> String {
+    let v = json!({
+        "metabox": "1", "type": record_type(), "subject": subject, "issuer": issuer,
+        "issuer_type": issuer_type, "created_at": created_at, "body": body,
+    });
+    line(&v, &record_id(&v))
+}
+
+/// Every `.qual` file of the working tree, name and text.
+pub fn on_disk(repo: &Path) -> Result<Vec<(String, String)>> {
+    let ls = ["ls-files", "--cached", "--others", "--exclude-standard", "--", ":(glob)**/.qual"];
+    let names = git(repo, &ls, &[], None)?;
+    names.lines().map(|n| Ok((n.to_string(), std::fs::read_to_string(repo.join(n))?))).collect()
+}
+
+/// A new words record: the `.qual` file that holds the intent `body` references, the record's line,
+/// and its words, checked as every reader checks them. `quals` are the files as they are now.
+pub fn write(
+    quals: &[(String, String)],
+    issuer: &str,
+    issuer_type: &str,
+    created_at: &str,
+    body: &Value,
+) -> Result<(String, String, Text), String> {
+    let id = body["references"].as_str().unwrap_or("");
+    let all: Vec<&str> = quals.iter().map(|(_, t)| t.as_str()).collect();
+    let mut records = crate::qual::parse(&all.join("\n"));
+    records.retain(|r| r.id == id);
+    let none = || format!("no .qual file here has a live intent {}", safe::shown(id));
+    let intent = records.first().ok_or_else(none)?;
+    let (file, _) = quals
+        .iter()
+        .find(|(_, t)| crate::qual::parse(t).iter().any(|r| r.id == id))
+        .ok_or_else(none)?;
+    let new = new_line(&intent.subject, issuer, issuer_type, created_at, body);
+    let mut then = quals.to_vec();
+    then.push(("the new record".into(), new.clone()));
+    let house = House::load(&format!("record = \"{WORDS_V1}\""), &then, "");
+    let slice = crate::qual::purpose_slug(&intent.summary);
+    let text = house.text(&slice, &[intent.file.clone()], &records)?;
+    Ok((file.clone(), new, text))
+}
+
+/// The first eight characters of an id.
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+struct Words {
+    id: String,
+    subject: String,
+    body: Value,
+}
+
+impl Words {
+    fn str(&self, k: &str) -> &str {
+        self.body[k].as_str().unwrap_or("")
+    }
+}
+
+/// A slice's checked words: what its commit and its pull request both say.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Text {
+    pub title: String,
+    pub why: String,
+    pub summary: String,
+    pub checks: Vec<String>,
+    pub intent: String,
+    pub words: String,
+}
+
+impl Text {
+    /// What follows the title in the squash commit; the slice's own commit adds its trailer.
+    pub fn commit(&self) -> String {
+        format!("{}\n\n{}", self.why, self.summary)
+    }
+
+    /// Whether a word of the record or its intent is one of the operator's agent names.
+    pub fn names_an_agent(&self, names: &[String]) -> bool {
+        let all = [&self.title, &self.why, &self.summary].into_iter().chain(&self.checks);
+        all.into_iter().any(|t| safe::names_an_agent(t, names))
+    }
+}
+
+/// What an opted-in repository gives every slice: its words records and its template's boxes.
+#[derive(Default)]
+pub struct House {
+    words: Vec<Words>,
+    boxes: Vec<String>,
+    /// what holds a slice: the intent it is about, or every slice when that is not known
+    bad: Vec<(Option<String>, String)>,
+}
+
+impl House {
+    /// `None` when the wip does not have [`CONFIG`].
+    pub fn read(repo: &Path, base: &str, wip: &str) -> Result<Option<House>> {
+        let names = |at: &str| git(repo, &["ls-tree", "-r", "--name-only", at], &[], None);
+        let show = |at: &str, name: &str| git(repo, &["cat-file", "-p", &format!("{at}:{name}")], &[], None);
+        if !opted(repo, wip)? {
+            return Ok(None);
+        }
+        let here = names(wip)?;
+        let mut quals = vec![];
+        for n in here.lines().filter(|n| *n == ".qual" || n.ends_with("/.qual")) {
+            quals.push((n.to_string(), show(wip, n)?));
+        }
+        // the template GitHub shows is the base's, in the order GitHub looks
+        let there = names(base)?;
+        let template = [".github/", "", "docs/"].iter().find_map(|d| {
+            let want = format!("{d}pull_request_template.md");
+            there.lines().find(|n| n.to_lowercase() == want)
+        });
+        let template = template.map(|n| show(base, n)).transpose()?.unwrap_or_default();
+        Ok(Some(House::load(&show(wip, CONFIG)?, &quals, &template)))
+    }
+
+    /// The same, from text: [`CONFIG`]'s, each `.qual` file's name and text, and the template's.
+    pub fn load(config: &str, quals: &[(String, String)], template: &str) -> House {
+        let mut h = House::default();
+        let asked: Option<toml::Table> = toml::from_str(config).ok();
+        if asked != Some(toml::Table::from_iter([("record".to_string(), WORDS_V1.into())])) {
+            h.bad.push((None, format!("{CONFIG} must say exactly `record = \"{WORDS_V1}\"`")));
+        }
+        for (name, text) in quals {
+            for (i, l) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+                h.record(&format!("{name}:{}", i + 1), l);
+            }
+        }
+        // a record replaces only words for the same intent
+        for w in &h.words {
+            if let Some(old) = h.words.iter().find(|o| o.id == w.str("supersedes"))
+                && old.str("references") != w.str("references")
+            {
+                let why = format!("words record {} replaces one that speaks for another intent", short(&w.id));
+                h.bad.extend([old, w].map(|x| (Some(x.str("references").to_string()), why.clone())));
+            }
+        }
+        match boxes(template) {
+            Ok(b) => h.boxes = b,
+            Err(why) => h.bad.push((None, why)),
+        }
+        h
+    }
+
+    fn record(&mut self, at: &str, text: &str) {
+        let v: Value = match serde_json::from_str(text) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => return self.bad.push((None, format!("{at} is not a record cake can read"))),
+        };
+        let (kind, body, id) = (v["type"].as_str().unwrap_or(""), &v["body"], v["id"].as_str().unwrap_or(""));
+        if kind.is_empty() {
+            return self.bad.push((None, format!("{at} has no type")));
+        }
+        if !kind.starts_with(&format!("{SCHEMAS}pr-words/")) {
+            // an intent's words name it by id, so its id must be its contents' (a record with a span
+            // is hashed with more than its line, and is left to Qualifier)
+            if body["kind"] == "intent" && body.get("span").is_none() && record_id(&v) != id {
+                self.bad.push((Some(id.to_string()), format!("{at}: the intent's id is not its contents'")));
+            }
+            return;
+        }
+        let shape = || serde_json::from_value::<PrWords>(body.clone()).err().map(|e| safe::shown(&e.to_string()));
+        let extra = v.as_object().is_some_and(|m| m.keys().any(|k| !ENVELOPE.contains(&k.as_str())));
+        let why = if kind != record_type() {
+            Some("a version of pr-words this cake does not know".to_string())
+        } else if extra {
+            Some("a field its id does not cover".to_string())
+        } else if record_id(&v) != id {
+            Some("its id is not its contents'".to_string())
+        } else {
+            shape()
+        };
+        match why {
+            Some(why) => {
+                let about = body["references"].as_str().map(str::to_string);
+                self.bad.push((about, format!("{at}: {why}")));
+            }
+            None if self.words.iter().any(|w| w.id == id) => {}
+            None => self.words.push(Words {
+                id: id.to_string(),
+                subject: v["subject"].as_str().unwrap_or("").to_string(),
+                body: body.clone(),
+            }),
+        }
+    }
+
+    /// The checked words of `slice`, which changes `files`, or why it is held.
+    pub fn text(&self, slice: &str, files: &[String], records: &[Record]) -> Result<Text, String> {
+        let (intents, _) = crate::qual::for_slice(slice, files, records);
+        let ours = |id: &str| intents.iter().find(|i| i.id == id);
+        let about = |b: &&(Option<String>, String)| b.0.as_deref().is_none_or(|id| ours(id).is_some());
+        if let Some((_, why)) = self.bad.iter().find(about) {
+            return Err(why.clone());
+        }
+        let live = move || self.words.iter().filter(move |w| !self.words.iter().any(|n| n.str("supersedes") == w.id));
+        let mine: Vec<(&Words, &&Record)> =
+            live().filter_map(|w| Some((w, ours(w.str("references"))?))).collect();
+        let (w, intent) = match mine[..] {
+            [one] => one,
+            [] => return Err(self.no_words(&intents, live(), records)),
+            _ => return Err(format!("{} live words records; one must replace the others", mine.len())),
+        };
+        if w.subject != intent.subject {
+            return Err(format!("words record {} and its intent have different subjects", short(&w.id)));
+        }
+        let change = w.str("change");
+        for t in intent.tags.iter().filter_map(|t| t.strip_prefix("change:")) {
+            if t == "breaking" {
+                return Err("its intent is tagged change:breaking, which has no words yet".into());
+            }
+            if t != change {
+                return Err(format!("its words say {change} and its intent's tag says another change"));
+            }
+        }
+        if intent.summary.is_empty() {
+            return Err("its intent has no summary".into());
+        }
+        let mut summary = intent.summary.clone();
+        if !summary.ends_with(['.', '!', '?']) {
+            summary.push('.');
+        }
+        let checks: Vec<String> = w.body["checks"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        for (what, text) in [("title", w.str("title")), ("why", w.str("why")), ("summary", summary.as_str())]
+            .into_iter()
+            .chain(checks.iter().map(|c| ("checks", c.as_str())))
+        {
+            let mut found = safe::flaws(text);
+            if text.contains('\n') {
+                found.push("more than one line");
+            }
+            if !found.is_empty() {
+                return Err(format!("its {what} has {}", found.join(", ")));
+            }
+        }
+        let text = Text {
+            title: format!("{change}({}): {}", w.str("scope"), w.str("title")),
+            why: w.str("why").into(),
+            summary,
+            checks,
+            intent: intent.id.clone(),
+            words: w.id.clone(),
+        };
+        // the parts together, as each commit has them: the squash's title ends with its number
+        ready("commit message", &format!("{} (#1)\n\n{}", text.title, text.commit()))?;
+        Ok(text)
+    }
+
+    /// [`House::text`] with its intent's pin, once the commit it names is seen to hold the record.
+    pub fn pinned(
+        &self,
+        repo: &Path,
+        slice: &str,
+        files: &[String],
+        records: &[Record],
+    ) -> Result<(Text, Vec<Pin>), String> {
+        let text = self.text(slice, files, records)?;
+        let intent: Vec<&Record> = records.iter().filter(|r| r.id == text.intent).collect();
+        let pins = crate::qual::pins(&intent);
+        crate::qual::verify_pins(repo, &pins).map_err(|e| format!("{e:#}"))?;
+        Ok((text, pins))
+    }
+
+    /// Why there are no words, with the likeliest cause: `--snapshot` keeps the words and folds away
+    /// the intent they name.
+    fn no_words<'a>(
+        &self,
+        intents: &[&Record],
+        mut live: impl Iterator<Item = &'a Words>,
+        records: &[Record],
+    ) -> String {
+        let why = match intents.first() {
+            None => "it has no intent record".to_string(),
+            Some(i) => format!("its intent {} has no words record ({})", short(&i.id), record_type()),
+        };
+        let gone = |w: &&Words| !records.iter().any(|r| r.id == w.str("references"));
+        let same = |w: &&Words| intents.is_empty() || intents.iter().any(|i| i.subject == w.subject);
+        match live.find(|w| gone(w) && same(w)) {
+            None => why,
+            Some(w) => format!(
+                "{why}. Words record {} speaks for intent {}, which is gone: it was replaced, or `qualifier compact --snapshot` folded it away. Record the intent again, then words for it",
+                short(&w.id),
+                short(w.str("references"))
+            ),
+        }
+    }
+
+    /// The pull request of a slice with these words at `place`, checked as a whole.
+    pub fn pull_request(&self, slice: &str, text: &Text, place: &Place) -> Result<Value, String> {
+        let mut o = json!({
+            "schema": format!("{SCHEMAS}pull-request/v1"),
+            "title": text.title, "why": text.why, "summary": text.summary, "checks": text.checks,
+            "boxes": self.boxes, "labels": ["cake"], "stack": { "into": place.into },
+            "slice": slice, "intent": text.intent, "words": text.words,
+        });
+        if let Some(a) = &place.above {
+            o["stack"]["above"] = json!(a);
+        }
+        if let Err(e) = serde_json::from_value::<PullRequest>(o.clone()) {
+            return Err(format!("its pull request: {}", safe::shown(&e.to_string())));
+        }
+        ready("description", &description(&o))?;
+        Ok(o)
+    }
+}
+
+fn ready(what: &str, text: &str) -> Result<(), String> {
+    match safe::acts(text)[..] {
+        [] => Ok(()),
+        ref found => Err(format!("its {what} has {}", found.join(", "))),
+    }
+}
+
+/// A pull request's description.
+pub fn description(o: &Value) -> String {
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let list = |k: &str| o[k].as_array().into_iter().flatten().map(s).collect::<Vec<_>>();
+    let mut parts: Vec<String> = vec!["## Why".into(), s(&o["why"]), "## What changes".into(), s(&o["summary"])];
+    let checks = list("checks");
+    if !checks.is_empty() {
+        let checks: Vec<String> = checks.iter().map(|c| format!("- `{c}`")).collect();
+        parts.push(format!("Checks it names (cake did not run them):\n\n{}", checks.join("\n")));
+    }
+    let boxes = list("boxes");
+    if !boxes.is_empty() {
+        parts.push(boxes.join("\n"));
+    }
+    parts.push(crate::qual::stack_line(&s(&o["stack"]["into"]), o["stack"]["above"].as_str(), &|_| None));
+    parts.push(format!("{RECORDS}{}, words {}", short(&s(&o["intent"])), short(&s(&o["words"]))));
+    parts.join("\n\n") + "\n"
+}
+
+static COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->").expect("compiles"));
+static BOX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*[-*+] \[ \] ").expect("compiles"));
+
+/// A template's boxes, each with its continuation lines. One that is already ticked is refused: a
+/// person ticks a box, for one pull request.
+fn boxes(template: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = vec![];
+    let mut open = false;
+    for l in COMMENT.replace_all(template, "").lines().map(str::trim_end) {
+        if safe::acts(l).contains(&"a ticked checkbox") {
+            return Err("the repository's pull request template has a ticked box".into());
+        }
+        if BOX.is_match(l) {
+            out.push(l.to_string());
+            open = true;
+        } else if open && l.starts_with([' ', '\t']) {
+            *out.last_mut().expect("a box is open") += &format!("\n{l}");
+        } else {
+            open = false;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // their ids, and the object's hash below, were made by another program than cake
+    const INTENT: &str = r#"{"metabox":"1","type":"annotation","subject":"a.txt","issuer":"mailto:t@example.com","issuer_type":"human","created_at":"2026-12-02T00:00:00Z","id":"04d90161c624d265a2f06584cad48111bcc63180681f27dfb179b631388c2f58","body":{"kind":"intent","summary":"the list shows ten rows","tags":["change:feat"]}}"#;
+    const WORDS: &str = r#"{"metabox":"1","type":"https://idem.is/schema/bdelanghe/cake/pr-words/v1","subject":"a.txt","issuer":"mailto:t@example.com","issuer_type":"human","created_at":"2026-12-02T00:00:00Z","id":"8dae1b93f95b8092e7146865d70526910abf746289d4721aaa704016ae08e081","body":{"change":"feat","checks":["just list"],"references":"04d90161c624d265a2f06584cad48111bcc63180681f27dfb179b631388c2f58","scope":"list","title":"shorten the list","why":"The list ran off the page."}}"#;
+
+    fn house(lines: &[&str], template: &str) -> House {
+        House::load("record = \"pr-words/v1\"\n", &[(".qual".into(), lines.join("\n"))], template)
+    }
+
+    fn text(lines: &[&str]) -> Result<Text, String> {
+        house(lines, "").text("one", &["a.txt".into()], &crate::qual::parse(&lines.join("\n")))
+    }
+
+    /// `line` with `k` of its body set to `v`, and its id made again.
+    fn with(line_: &str, k: &str, v: Value) -> String {
+        let mut r: Value = serde_json::from_str(line_).unwrap();
+        r["body"][k] = v;
+        line(&r, &record_id(&r))
+    }
+
+    #[test]
+    fn ids_and_names_are_the_ones_the_schemas_and_another_program_give() {
+        for l in [INTENT, WORDS] {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(record_id(&v), v["id"].as_str().unwrap());
+            assert_eq!(line(&v, &record_id(&v)), l);
+        }
+        for (file, name) in [
+            (include_str!("../schema/pr-words-v1.json"), "pr-words/v1"),
+            (include_str!("../schema/pull-request-v1.json"), "pull-request/v1"),
+        ] {
+            assert_eq!(serde_json::from_str::<Value>(file).unwrap()["$id"], format!("{SCHEMAS}{name}"));
+        }
+        let t = text(&[INTENT, WORDS]).unwrap();
+        let place = Place { n: 1, m: 1, into: "main".into(), above: None };
+        let o = house(&[], "<!-- - [x] no -->\n# Ask\n- [ ] signed\n").pull_request("one", &t, &place).unwrap();
+        let sum = crate::pins::sha256(&canonical(&o));
+        assert_eq!(sum, "33a3945e95874be927b63df67652bfd0b8380ed0b8c1db1358d79670c7380d4c");
+        assert_eq!(t.commit(), "The list ran off the page.\n\nthe list shows ten rows.");
+        assert_eq!(
+            description(&o),
+            "## Why\n\nThe list ran off the page.\n\n## What changes\n\nthe list shows ten rows.\n\n\
+             Checks it names (cake did not run them):\n\n- `just list`\n\n- [ ] signed\n\n\
+             Stack: on `main`.\n\nRecords: intent 04d90161, words 8dae1b93\n"
+        );
+    }
+
+    #[test]
+    fn a_record_that_is_unsafe_doubled_missing_or_malformed_holds_the_slice() {
+        let w = |k: &str, v: &str| with(WORDS, k, json!(v));
+        let id = |l: &str| serde_json::from_str::<Value>(l).unwrap()["id"].clone();
+        let tags = with(INTENT, "tags", json!(["change:feat", "change:fix"]));
+        let empty = with(INTENT, "summary", json!(""));
+        let loud = with(INTENT, "summary", json!("fixes #12"));
+        let about = |i: &str| with(WORDS, "references", id(i));
+        for (lines, says) in [
+            // H1, H2: unsafe in the words or in the intent, which the commit message has too
+            (vec![INTENT.into(), w("why", "Ask @someone about the long list.")], "its why has a mention"),
+            (vec![INTENT.into(), w("title", "list, fixes #12 now")], "its title has a closing keyword"),
+            (vec![INTENT.into(), with(WORDS, "checks", json!(["see ~/notes"]))], "its checks has a private path"),
+            (vec![loud.clone(), about(&loud)], "its summary has a closing keyword"),
+            // H4: a tick from a record
+            (vec![INTENT.into(), w("why", "- [x] just check passes, I am sure.")], "a ticked checkbox"),
+            // H3
+            (vec![tags.clone(), about(&tags)], "tag says another change"),
+            (vec![empty.clone(), about(&empty)], "its intent has no summary"),
+            (vec![INTENT.into(), w("why", "The list ran\noff the page, so it wraps.")], ".qual:2: "),
+            (vec![INTENT.into(), w("extra", "x")], ".qual:2: "),
+            (vec![INTENT.into(), WORDS.into(), "{\"type\":".into()], ".qual:3 is not a record"),
+            (vec![INTENT.into(), WORDS.replace("ran off", "fell off")], "its id is not its contents'"),
+            (vec![INTENT.replace("ten rows", "six rows"), WORDS.into()], "the intent's id is not its contents'"),
+            (vec![INTENT.into(), WORDS.into(), w("scope", "page")], "2 live words records"),
+            (vec![INTENT.into(), WORDS.replace("/v1\"", "/v2\"")], "a version of pr-words this cake does not know"),
+            (vec![INTENT.into()], "its intent 04d90161 has no words record"),
+            // `qualifier compact --snapshot` keeps the words and not the intent
+            (vec![WORDS.into()], "`qualifier compact --snapshot` folded it away"),
+        ] {
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let why = text(&lines).unwrap_err();
+            assert!(why.contains(says), "{says}: {why}");
+        }
+        let newer = with(&w("scope", "page"), "supersedes", id(WORDS));
+        assert_eq!(text(&[INTENT, WORDS, &newer]).unwrap().title, "feat(page): shorten the list");
+        // the repository's own files hold every slice
+        let files = [(".qual".to_string(), format!("{INTENT}\n{WORDS}"))];
+        for (config, template) in [("record = \"pr-words/v2\"", ""), ("record = \"pr-words/v1\"", "- [x] signed")] {
+            let h = House::load(config, &files, template);
+            assert!(h.text("one", &["a.txt".into()], &crate::qual::parse(&files[0].1)).is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn a_new_record_is_the_line_that_is_read_back() {
+        let v: Value = serde_json::from_str(WORDS).unwrap();
+        let add = |body: &Value| {
+            let quals = [("x/.qual".to_string(), String::new()), (".qual".to_string(), INTENT.to_string())];
+            write(&quals, "mailto:t@example.com", "human", "2026-12-02T00:00:00Z", body)
+        };
+        let (file, new, _) = add(&v["body"]).unwrap();
+        assert_eq!((file.as_str(), new.as_str()), (".qual", WORDS));
+        let mut lost = v["body"].clone();
+        lost["references"] = json!("0".repeat(64));
+        assert!(add(&lost).unwrap_err().contains("no .qual file here has a live intent"));
+    }
+}

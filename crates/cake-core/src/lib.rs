@@ -22,6 +22,7 @@ pub mod qual;
 pub mod records;
 pub mod red;
 pub mod resolve;
+pub mod safe;
 pub mod selector;
 pub mod shelf;
 pub mod stand;
@@ -29,6 +30,7 @@ pub mod sync;
 pub mod tree;
 pub mod trunk;
 pub mod unclaimed;
+pub mod words;
 pub mod wip_on_base;
 
 pub mod absorb;
