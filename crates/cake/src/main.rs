@@ -7,6 +7,7 @@ mod budget;
 mod claims;
 mod cut_trees;
 mod doorbell;
+mod gh_checks;
 mod gh_read;
 mod heads;
 mod hook;
@@ -2051,8 +2052,12 @@ fn main() -> Result<()> {
             }
         }
         Some("gh") => {
-            // read-only, for jobs (gh_read.rs): many pull requests in one query, under budget's rule
-            let code = gh_read::main(&args, ts, as_json)?;
+            // read-only, for jobs, under budget's rule: many pull requests in one query
+            // (gh_read.rs), or why one commit's checks failed or wait (gh_checks.rs)
+            let code = match args.get(1).map(String::as_str) {
+                Some("checks") => gh_checks::main(&args, ts, as_json)?,
+                _ => gh_read::main(&args, ts, as_json)?,
+            };
             if code != 0 {
                 std::process::exit(code);
             }
