@@ -783,6 +783,125 @@ fn derived_wants(
     Ok((ws, held))
 }
 
+/// The void list read now, with its path (`CAKE_VOID_APPROVALS`, default
+/// `~/.lobby/ops/cake-home/VOID_APPROVALS`); one that cannot be read refuses (`accept::void_list`).
+fn approval_void_list() -> Result<(String, String)> {
+    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
+    let path = named.clone().unwrap_or_else(|| {
+        format!(
+            "{}/.lobby/ops/cake-home/VOID_APPROVALS",
+            std::env::var("HOME").unwrap_or_default()
+        )
+    });
+    let void = accept::void_list(&path, named.is_some())?;
+    Ok((path, void))
+}
+
+/// Every program and file a pay push uses, fixed here and nowhere else, from the password
+/// database and fixed directories only: no environment variable (HOME, PATH, XDG_*, CHITIN_*,
+/// CAKE_*) moves any of them.
+struct PayPlaces {
+    /// the login's home, from the password database
+    home: PathBuf,
+    git: PathBuf,
+    ssh: PathBuf,
+    chitin: PathBuf,
+    ssh_config: PathBuf,
+    known_hosts: PathBuf,
+    /// chitin's default state directory under that home, passed to chitin explicitly
+    chitin_state: PathBuf,
+    /// the default void list; a missing one is an empty list, as when no path is named
+    void_list: PathBuf,
+    /// where each push's private repository is made, mode 0700
+    scratch: PathBuf,
+}
+
+impl PayPlaces {
+    fn resolve() -> Result<Self> {
+        let (home, _user) = passwd_home()?;
+        let tool = |name: &str| pinned_tool(&home, name);
+        Ok(PayPlaces {
+            git: tool("git")?,
+            ssh: tool("ssh")?,
+            chitin: tool("chitin")?,
+            ssh_config: home.join(".ssh/config"),
+            known_hosts: home.join(".ssh/known_hosts"),
+            chitin_state: home.join(".local/state/chitin"),
+            void_list: home.join(".lobby/ops/cake-home/VOID_APPROVALS"),
+            scratch: home.join(".cache/cake/box-push"),
+            home,
+        })
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "git {}, ssh {} -F {} with known hosts {}, chitin {} with HOME {} and state {}, void list {}, scratch {}",
+            self.git.display(),
+            self.ssh.display(),
+            self.ssh_config.display(),
+            self.known_hosts.display(),
+            self.chitin.display(),
+            self.home.display(),
+            self.chitin_state.display(),
+            self.void_list.display(),
+            self.scratch.display()
+        )
+    }
+}
+
+/// The login's home directory and user name from the password database (`getpwuid_r` for the
+/// real uid), never from `HOME` or `USER`.
+fn passwd_home() -> Result<(PathBuf, String)> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: getuid has no preconditions
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: an all-zero passwd is a valid value of a plain C struct; getpwuid_r fills it
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: pw, buf (of the length given) and found outlive the call
+    let rc = unsafe { libc::getpwuid_r(uid, &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
+    anyhow::ensure!(
+        rc == 0 && !found.is_null() && !pw.pw_dir.is_null() && !pw.pw_name.is_null(),
+        "uid {uid} has no password entry (getpwuid_r returned {rc}); a pay push finds nothing from HOME"
+    );
+    // SAFETY: getpwuid_r succeeded, so both are NUL-terminated strings inside buf
+    let (dir, name) = unsafe { (CStr::from_ptr(pw.pw_dir), CStr::from_ptr(pw.pw_name)) };
+    let home = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
+    anyhow::ensure!(
+        home.is_absolute(),
+        "uid {uid}'s home {} is not an absolute path",
+        home.display()
+    );
+    let user = name
+        .to_str()
+        .context("the login name is not UTF-8")?
+        .to_string();
+    anyhow::ensure!(
+        !user.is_empty() && !user.contains('/'),
+        "uid {uid}'s login name {user:?} cannot name a directory"
+    );
+    Ok((home, user))
+}
+
+/// `name` at one exact path, `<home>/.nix-profile/bin/<name>` (the home from the password
+/// database), canonicalized so the run holds the program itself rather than a link that could be
+/// repointed mid-run. There is no list and no fallback, and PATH is never read: a missing one is
+/// refused. On macOS `/usr/bin/git` is the Xcode shim, which picks a git at run time, so no system
+/// directory stands in. These run on this machine; the box's side of the push is its own git.
+fn pinned_tool(home: &std::path::Path, name: &str) -> Result<PathBuf> {
+    let p = home.join(".nix-profile/bin").join(name);
+    anyhow::ensure!(
+        p.is_file(),
+        "no {name} at {}; a pay push takes no other place and looks nothing up on PATH",
+        p.display()
+    );
+    p.canonicalize()
+        .with_context(|| format!("cannot resolve {}", p.display()))
+}
+
 /// The approval `id`, refused when it is in the void list (`CAKE_VOID_APPROVALS`, default
 /// `~/.lobby/ops/cake-home/VOID_APPROVALS`: one id prefix per line, `#` comments) before and after
 /// it resolves: an approval given by mistake or superseded lands nothing, though its signature verifies.
@@ -793,14 +912,7 @@ fn approval(
     id: &str,
     signers: &[&str],
 ) -> Result<accept::Approval> {
-    let named = std::env::var("CAKE_VOID_APPROVALS").ok();
-    let path = named.clone().unwrap_or_else(|| {
-        format!(
-            "{}/.lobby/ops/cake-home/VOID_APPROVALS",
-            std::env::var("HOME").unwrap_or_default()
-        )
-    });
-    let void = accept::void_list(&path, named.is_some())?;
+    let (path, void) = approval_void_list()?;
     accept::not_void(&void, &path, id)?;
     let ap = accept::approval(chitin, state, id, signers)?;
     accept::not_void(&void, &path, &ap.msg_id)?;
@@ -1131,6 +1243,59 @@ fn box_command(args: &[String]) -> Result<()> {
     let plan = cake_box::plan(&words)?;
     if plan.is_dry_run() {
         println!("{}", serde_json::to_string(plan.argv())?);
+        if plan.pay().is_some() {
+            match PayPlaces::resolve() {
+                Ok(places) => eprintln!("an --apply would use: {}", places.describe()),
+                Err(e) => eprintln!("an --apply would refuse: {e:#}"),
+            }
+        }
+    }
+    if plan.pay().is_some() && !plan.is_dry_run() {
+        // fixed: this directory, the cake-box, Bobby, and the programs and files of
+        // PayPlaces; no flag or environment variable changes any of them
+        let places = PayPlaces::resolve()?;
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&places.scratch)
+                .with_context(|| format!("cannot make {}", places.scratch.display()))?;
+        }
+        let repo = std::env::current_dir().context("cannot read the current directory")?;
+        let tools = cake_box::PayTools {
+            git: &places.git,
+            ssh: &places.ssh,
+            chitin: &places.chitin,
+            ssh_config: &places.ssh_config,
+            known_hosts: &places.known_hosts,
+        };
+        let clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(u64::MAX, |d| d.as_secs())
+        };
+        let remote = cake_box::pay_remote();
+        let env = cake_box::PayEnv {
+            repo: &repo,
+            remote: &remote,
+            tools: &tools,
+            home: &places.home,
+            chitin_state: &places.chitin_state,
+            scratch: &places.scratch,
+            signer: approvers::BOBBY,
+            clock: &clock,
+        };
+        let void_path = places
+            .void_list
+            .to_str()
+            .context("the void list's path is not UTF-8")?;
+        let not_void = |id: &str| -> Result<()> {
+            let void = accept::void_list(void_path, false)?;
+            accept::not_void(&void, void_path, id)
+        };
+        println!("{}", cake_box::apply_pay_push(&plan, &env, &not_void)?);
+        return Ok(());
     }
     plan.execute(|argv| {
         let status = std::process::Command::new(&argv[0])
@@ -4982,4 +5147,36 @@ fn main() -> Result<()> {
         _ => bail!("{USAGE}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pay_places_tests {
+    use super::pinned_tool;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_tool_missing_from_the_nix_profile_is_refused_not_found_elsewhere() {
+        // a home with no nix profile: no fallback to /usr/bin/git (the Xcode shim on macOS), /bin
+        // or any nix directory, even where those hold the tool
+        let home = tempfile::tempdir().unwrap();
+        for name in ["git", "ssh", "chitin"] {
+            let e = format!("{:#}", pinned_tool(home.path(), name).expect_err(name));
+            let want = home.path().join(".nix-profile/bin").join(name);
+            assert!(e.contains(&format!("no {name} at {}", want.display())), "{e}");
+            assert!(e.contains("looks nothing up on PATH"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_tool_is_taken_from_the_one_exact_path_only() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".nix-profile/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(pinned_tool(home.path(), "git").unwrap(), git.canonicalize().unwrap());
+        // ssh is not there, whatever a system directory holds: refused
+        assert!(pinned_tool(home.path(), "ssh").is_err());
+    }
 }

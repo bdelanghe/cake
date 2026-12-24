@@ -3,6 +3,7 @@ pub mod cake_box;
 pub mod cargo;
 pub mod change;
 pub mod check;
+pub mod chitin_ledger;
 pub mod cut;
 pub mod deps;
 pub mod derive;
