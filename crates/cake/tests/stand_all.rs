@@ -225,23 +225,45 @@ impl W {
 }
 
 #[test]
-fn a_conflicting_wip_is_left_as_it_was_and_the_next_one_is_stood_and_pushed() {
+fn a_conflicting_wip_is_left_to_retouch_and_the_next_one_is_stood_and_pushed() {
     let w = world(&[("o/b", Main::Conflict), ("o/a", Main::Clean)]);
     let (b, a) = (&w.targets[0], &w.targets[1]);
     let a_old = a.origin_wip();
     let (b_origin, b_work) = (b.origin_refs(), b.work_state());
+    let retouch = "refs/cake/retouch/wip/bob";
+
+    // a dry run names the conflict and writes no ref
+    let (_, d) = w.json(&[]);
+    assert_eq!(d[0]["state"], "left-to-retouch", "{d}");
+    assert!(d[0]["retouch"].is_null(), "{d}");
+    let none = Command::new("git").current_dir(&b.work).args(["rev-parse", "--verify", "-q", retouch]).output().unwrap();
+    assert!(!none.status.success(), "a dry run writes no retouch ref");
 
     let (ok, v) = w.json(&["--apply"]);
-    assert!(!ok, "a wip left untouched makes the exit nonzero: {v}");
+    assert!(!ok, "a wip left to retouch makes the exit nonzero: {v}");
 
-    // the conflicting wip: reported with its reason, nothing moved, no side ref written
+    // the conflicting wip: stood with jj onto a ref no branch is, with its files and resolver;
+    // no branch moved, nothing pushed, nothing re-iced
     assert_eq!(v[0]["repo"], "o/b", "{v}");
-    assert_eq!(v[0]["state"], "left-untouched", "{v}");
-    let why = v[0]["reason"].as_str().unwrap();
-    assert!(why.contains("conflict") && why.contains("a.txt"), "{why}");
+    assert_eq!(v[0]["state"], "left-to-retouch", "{v}");
+    assert_eq!(v[0]["conflicts"], serde_json::json!(["a.txt"]), "{v}");
+    assert_eq!(v[0]["retouch"], retouch, "{v}");
+    assert_eq!(v[0]["resolver"], "bob", "{v}");
+    assert!(v[0]["action"].as_str().unwrap().contains("--flatten"), "{v}");
+    let kept = git(&b.work, &["rev-parse", retouch]);
+    assert_eq!(v[0]["retouch_commit"], kept.as_str(), "{v}");
+    let main = git(&b.work, &["rev-parse", "origin/main"]);
+    assert_eq!(git(&b.work, &["rev-parse", &format!("{kept}^")]), main, "kept on the new main");
+    let tree = git(&b.work, &["ls-tree", "--name-only", &kept]);
+    assert!(tree.contains(".jjconflict-side-0"), "jj's conflicted tree: {tree}");
     assert_eq!(b.origin_refs(), b_origin, "origin of the conflicting wip unchanged");
     assert_eq!(b.work_state(), b_work, "its clone's branches and checkout unchanged");
     assert!(!b.dir.join("cake.lock").exists(), "and nothing was re-iced");
+
+    // a second pass keeps the same commit on the ref
+    let (_, again) = w.json(&["--apply"]);
+    assert_eq!(again[0]["retouch_commit"], kept.as_str(), "{again}");
+    assert_eq!(b.origin_refs(), b_origin);
 
     // the other one, after it: stood on the new main, re-iced, pushed with a lease
     assert_eq!(v[1]["repo"], "o/a", "{v}");

@@ -1819,17 +1819,24 @@ impl Ui {
                     format!("{lag} cake stood it in its clone, and the push waits for your signed order: {reason}. Next: sign the order to push it.")
                 } else if state == st::PUSH_REFUSED {
                     format!("{lag} cake stood it in its clone, but the push was refused: {reason}. Next: read what git said, then let the next pass push it again.")
+                } else if state == st::TO_RETOUCH {
+                    let files: Vec<&str> = rec["conflicts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let kept = rec["retouch"].as_str().map_or("no ref yet (a dry run)".to_string(), |r| format!("{r} in its clone"));
+                    let who = rec["resolver"].as_str().unwrap_or("its owner");
+                    format!("{lag} To retouch: cake stood it with jj, and {} conflict: {}. The conflicted stand is kept on {kept}, never pushed, and the wip is as it was. {who} resolves it. Next: {}.", count(files.len() as u64, "file"), files.join(", "), rec["action"].as_str().unwrap_or(reason))
                 } else if state == st::UNTOUCHED {
                     format!("{lag} cake tried to stand it and would not, so the wip is as it was: {reason}. Standing it is fleet work, not yours: a session makes the decision cake would not, in its clone.")
                 } else {
                     format!("{lag} cake stood it in its clone and could not finish: {reason}. Next: look at the wip in its clone before the next pass.")
                 };
-                let loud = if n > 0 {
-                    format!("{} BEHIND!", count(n, "commit").to_uppercase())
+                let (loud, short) = if state == st::TO_RETOUCH {
+                    ("TO RETOUCH!".to_string(), "to retouch".to_string())
+                } else if n > 0 {
+                    (format!("{} BEHIND!", count(n, "commit").to_uppercase()), format!("behind {base}"))
                 } else {
-                    "BEHIND!".to_string()
+                    ("BEHIND!".to_string(), format!("behind {base}"))
                 };
-                v.push(need(2, loud, &format!("behind {base}"), what));
+                v.push(need(2, loud, &short, what));
             }
         } else if behind > 0 {
             v.push(need(
