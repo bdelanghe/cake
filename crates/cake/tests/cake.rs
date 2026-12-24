@@ -1501,6 +1501,66 @@ fn prove_against(p: &std::path::Path, named: &str, tree: &str) -> (bool, String)
     (o.status.success(), out)
 }
 
+/// One cut, one verb: `bake` ices, counts and bakes, and says so: the plan's sha256 (the one `ice`
+/// locks), the slice commits, and the cut's invariant, every base..wip line in exactly one owner.
+#[test]
+fn bake_reports_the_plan_hash_the_slice_commits_and_every_line_in_one_owner() {
+    let d = intended();
+    let p = d.path();
+    std::fs::write(
+        p.join("plan.toml"),
+        "[[slice]]\nid='pr/1'\ntake=['a.txt','shared.txt']\n[[slice]]\nid='pr/2'\ntake=['new.txt']\n[fridge]\ntake=[]\nnever=['.qual']\n",
+    )
+    .unwrap();
+    let cake = |a: &[&str]| {
+        cake_bin()
+            .current_dir(p)
+            .args(a)
+            .args(["--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap()
+    };
+    let o = cake(&["bake", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let baked: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let hash = baked["plan_sha256"].as_str().unwrap();
+    assert_eq!(hash.len(), 64, "{baked}");
+    // the same hash `ice` writes into the lock
+    let o = cake(&["ice", "--lock", "cake.lock"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let lock = std::fs::read_to_string(p.join("cake.lock")).unwrap();
+    assert!(lock.contains(&format!("plan_sha256 = \"{hash}\"")), "{lock}");
+    let c = &baked["coverage"];
+    let held: Vec<(&str, u64)> = c["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| (h["owner"].as_str().unwrap(), h["lines"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(held.iter().map(|(o, _)| *o).collect::<Vec<_>>(), ["pr/1", "pr/2", "fridge"]);
+    assert!(held[0].1 > 0 && held[1].1 > 0, "{c}");
+    assert_eq!(held.iter().map(|(_, n)| n).sum::<u64>(), c["lines"].as_u64().unwrap(), "{c}");
+    assert_eq!(c["left_over"], 0);
+    assert_eq!(c["each_line_in_one_owner"], true);
+    let commits: Vec<&str> = baked["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["commit"].as_str().unwrap())
+        .collect();
+    assert_eq!(commits.len(), 2);
+    // the text says the same, in one line each
+    let o = cake(&["bake"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains(&format!("plan sha256 {hash} ")), "{out}");
+    assert!(out.contains("each in exactly one owner (pr/1 "), "{out}");
+    assert!(out.contains("; 0 left over"), "{out}");
+    for c in commits {
+        assert!(out.contains(&c[..12]), "{out}");
+    }
+}
+
 #[test]
 fn cake_slice_passes_a_head_only_when_its_tree_is_the_slice_the_plan_bakes() {
     let d = intended();

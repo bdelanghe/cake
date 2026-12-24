@@ -9,7 +9,7 @@ use std::process::Command;
 use cake_core::bake::bake;
 use cake_core::cut::Cut;
 use cake_core::diff::{Unit, hunk_range, lines};
-use cake_core::lock::{Lock, ice};
+use cake_core::lock::{Lock, ice, ice_counted};
 use cake_core::resolve::resolve;
 use cake_core::tree::units;
 
@@ -390,6 +390,28 @@ fn two_slices_split_one_hunk_by_lines_ice_proves_it_and_bake_makes_two_commits()
         git(p, &["show", &format!("{}:f.txt", b[1].commit)]),
         "fn a() {}\nfn b() {}\nfn c() {}"
     );
+}
+
+#[test]
+fn ice_counts_every_changed_line_in_exactly_one_owner() {
+    // one hunk adds b, c and d: s1 takes b, s2 c (and all of the new g.txt), the fridge d
+    let d = repo(&[
+        ("f.txt", Some(b"a\n"), Some(b"a\nb\nc\nd\n")),
+        ("g.txt", None, Some(b"x\ny\n")),
+    ]);
+    let p = d.path();
+    let text = plan(&[&["f.txt:+2"], &["f.txt:+3", "g.txt"]], &["f.txt:+4"]);
+    let cut = Cut::parse(&text).unwrap();
+    let (lock, c) = ice_counted(p, "main", "wip", &text, &cut).unwrap();
+    let c = c.expect("a plan of takes is counted");
+    assert_eq!(c.lines, 5);
+    assert_eq!(
+        c.held,
+        [("s1".to_string(), 1), ("s2".to_string(), 3), ("fridge".to_string(), 1)]
+    );
+    assert_eq!(c.left_over(), 0);
+    assert!(c.exact());
+    assert_eq!(lock, iced(p, &text), "the lock is ice's own");
 }
 
 /// splitmix64: seeded, so a failing case runs again by its seed.
