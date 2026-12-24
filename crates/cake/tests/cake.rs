@@ -3472,3 +3472,33 @@ fn derived_plan_reports_and_pins_rust_kind_matches() {
     assert!(!cut.fridge.take.iter().any(|take| take.starts_with("greet.rs")));
     assert_eq!(std::fs::read(&file).unwrap(), contents);
 }
+
+/// `cake box report` without --apply reads nothing from the box: an ssh on PATH that would
+/// record being run is never run, and a repository outside REPORT_REPOS is refused.
+#[test]
+fn a_box_report_dry_run_runs_no_ssh_and_posts_only_to_home() {
+    let d = tempfile::tempdir().unwrap();
+    let ran = d.path().join("ssh-ran");
+    let ssh = d.path().join("ssh");
+    std::fs::write(&ssh, format!("#!/bin/sh\ntouch '{}'\nexit 1\n", ran.display())).unwrap();
+    std::fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", d.path().display(), std::env::var("PATH").unwrap_or_default());
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let o = cake_bin()
+        .env("PATH", &path)
+        .args(["box", "report", "job", "--github-repo", "bdelanghe/home", "--sha", sha])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{said}{}", String::from_utf8_lossy(&o.stderr));
+    assert!(said.contains("dry run: nothing was read from the box"), "{said}");
+    assert!(!ran.exists(), "the dry run ran ssh");
+    let o = cake_bin()
+        .env("PATH", &path)
+        .args(["box", "report", "job", "--github-repo", "bdelanghe/cake", "--sha", sha, "--apply"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("posts only to bdelanghe/home"));
+    assert!(!ran.exists(), "a refused report ran ssh");
+}
