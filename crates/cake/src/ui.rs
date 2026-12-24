@@ -1,6 +1,6 @@
 //! `cake serve ui`: a read-mostly HTTP server so a plan can be read, and commented on with the
-//! Clax extension, in a browser (tailnet, Caddy). GET only: there are no write endpoints, writes
-//! stay cake verbs behind signing.
+//! Clax extension, in a browser (tailnet, Caddy). GET only, but for one guarded POST (a CI rerun,
+//! below): every other write stays a cake verb behind signing.
 //!
 //! The pages are a cake shop, and the same rules hold on every one of them (tests/ui.rs holds each
 //! route to them): one shared layout (`shell`: the awning, the sign with its doors, one `<h1>`);
@@ -40,6 +40,11 @@
 //! watcher shared by all subscribers. Each screen also registers read-only WebMCP tools
 //! (`cake_shop`, `cake_show`, `cake_attention`) through `document.modelContext` (or
 //! `navigator.modelContext`); each description names the CLI command that prints the same thing.
+//!
+//! `/ci` (`ui/ci_page.rs`) is every open pull request's CI by concern and repo, from the facts
+//! file `cake ci` writes; `/api/ci` and `/api/ci/facts` are the same as JSON. It holds the one
+//! write: `POST /api/ci/rerun` asks GitHub to run a check again through `cake ci rerun` (dry
+//! unless the JSON body says `"apply": true`, same-site only, and only a run the facts name).
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -62,6 +67,8 @@ use crate::watch::{Targets, Wip};
 
 pub(crate) mod art;
 use art::{Look, PrState, SliceState};
+mod ci_page;
+use ci_page::{CI_RERUN, Head, MAX_POST_BYTES};
 
 /// Where a page's diff and review links go, and whether `/how` hands off to Changeling. Only
 /// [`Links::Changeling`] (the default) names a tailnet address; the other two are for a crawl that
@@ -1208,6 +1215,10 @@ impl Ui {
                 Some(self.mine(&old))
             }
             ["how"] => self.how(page_no),
+            ["ci"] if page_no == 1 => {
+                let facts = ci_page::facts(self.shop_dir.as_deref());
+                Some(self.page("cake shop: CI by concern", "CI by concern", Door::Nowhere, &ci_page::body(&facts, query)))
+            }
             ["bakers"] => self.bakers_page(page_no),
             ["c", owner, name] => self.repo_page(owner, name, page_no),
             ["t", n] => {
@@ -2010,6 +2021,9 @@ impl Ui {
                 {"path": "/api/t/<n>", "what": "one cake's slices, n the target number", "cli": "cake show --json --wip <rev> --repo <clone>"},
                 {"path": "/api/attention", "what": "what needs him, most urgent first", "cli": "cake show --foryou --json"},
                 {"path": "/events", "what": "server-sent events: the /api/shop body on connect, then again only when it changes", "cli": null},
+                {"path": "/api/ci", "what": "every open pull request's CI: one row per concern, one column per repo, each cell the worst result, a count and its rows", "cli": "cake ci --concern --json"},
+                {"path": "/api/ci/facts", "what": "the CiRun and CiExpected facts behind /api/ci", "cli": "cake ci --facts --json"},
+                {"path": "/api/ci/rerun", "method": "POST", "what": "run a check again: a JSON body {repo, run_id, kind: check_run|actions_run, apply}; dry unless apply is true", "cli": "cake ci rerun <owner/repo> <check_run_id|run_id> [--run] [--apply]"},
             ],
         })
     }
@@ -2953,9 +2967,10 @@ impl Ui {
         )))
     }
 
-    /// The request line and the Host header, read within MAX_REQUEST_BYTES; `Err(status)` for a
-    /// request that is too long or has no end to its head.
-    fn read_head(s: &TcpStream) -> Result<(String, String), &'static str> {
+    /// The request line and the headers this server reads, within MAX_REQUEST_BYTES; `Err(status)`
+    /// for a request that is too long or has no end to its head. Only `POST /api/ci/rerun` has its
+    /// body read (at most MAX_POST_BYTES, from the same reader, so bytes already buffered count).
+    fn read_head(s: &TcpStream) -> Result<Head, &'static str> {
         let mut r = BufReader::new(s.take(MAX_REQUEST_BYTES));
         let mut line = String::new();
         let n = r.read_line(&mut line).map_err(|_| "400 Bad Request")?;
@@ -2966,7 +2981,8 @@ impl Ui {
                 "400 Bad Request"
             });
         }
-        let mut host = String::new();
+        let mut head = Head { line, ..Head::default() };
+        let mut length: Option<usize> = None;
         loop {
             let mut h = String::new();
             let n = r.read_line(&mut h).map_err(|_| "400 Bad Request")?;
@@ -2977,12 +2993,35 @@ impl Ui {
                 break;
             }
             if let Some((k, v)) = h.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("host") {
-                    host = v.trim().to_string();
+                let (k, v) = (k.trim(), v.trim().to_string());
+                if k.eq_ignore_ascii_case("host") {
+                    head.host = v;
+                } else if k.eq_ignore_ascii_case("content-type") {
+                    head.content_type = v;
+                } else if k.eq_ignore_ascii_case("origin") {
+                    head.origin = v;
+                } else if k.eq_ignore_ascii_case("sec-fetch-site") {
+                    head.sec_fetch_site = v;
+                } else if k.eq_ignore_ascii_case("content-length") {
+                    length = v.parse().ok();
                 }
             }
         }
-        Ok((line, host))
+        let mut it = head.line.split_whitespace();
+        let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or("/"));
+        let path = target.split(['?', '#']).next().unwrap_or("/");
+        if method == "POST" && path == CI_RERUN {
+            match length {
+                Some(n) if n > MAX_POST_BYTES => return Err("413 Content Too Large"),
+                Some(n) => {
+                    let mut body = vec![0u8; n];
+                    r.read_exact(&mut body).map_err(|_| "400 Bad Request")?;
+                    head.body = body;
+                }
+                None => {}
+            }
+        }
+        Ok(head)
     }
 
     /// `/api/*` and `/events`: the same data as the screens, as JSON, for agents and scripts.
@@ -3010,6 +3049,8 @@ impl Ui {
                 None => ("404 Not Found", err("no such baker")),
             },
             ["attention"] => ("200 OK", self.api_attention().to_string()),
+            ["ci"] => ("200 OK", crate::ci::grid(&ci_page::facts(self.shop_dir.as_deref())).to_string()),
+            ["ci", "facts"] => ("200 OK", ci_page::api_facts(ci_page::facts(self.shop_dir.as_deref())).to_string()),
             // exactly what `cake show --json` prints for the target
             ["t", n] => match self.idx(n).and_then(|i| self.wip(i)) {
                 Err(_) => ("404 Not Found", err("no such target")),
@@ -3109,13 +3150,14 @@ impl Ui {
             drain(s);
             Ok(())
         };
-        let (line, host) = match Self::read_head(&s) {
+        let head = match Self::read_head(&s) {
             Ok(x) => x,
             Err(status) => return refuse(&mut s, status),
         };
+        let host = head.host.clone();
         self.begin_request();
         crate::timing::begin();
-        let mut it = line.split_whitespace();
+        let mut it = head.line.split_whitespace();
         let (method, target) = (it.next().unwrap_or(""), it.next().unwrap_or("/"));
         let target = target.split('#').next().unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
@@ -3140,6 +3182,10 @@ impl Ui {
         }
         if path == "/healthz" && (method == "GET" || method == "HEAD") {
             return json_reply(&mut s, method, "200 OK", &healthz());
+        }
+        // the one write: checked in ci_page (JSON, same-site, a run the facts name), dry unless asked
+        if path == CI_RERUN {
+            return ci_page::rerun(&mut s, method, &head, &self.cake, self.shop_dir.as_deref());
         }
         if path == "/api" || path.starts_with("/api/") || path == "/events" {
             return self.api(&mut s, method, path, query);

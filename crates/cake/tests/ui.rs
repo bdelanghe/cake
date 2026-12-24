@@ -2260,3 +2260,42 @@ fn the_shop_api_carries_each_pull_requests_next_step() {
     assert_eq!(shop["bakers"][0]["owner"], "o", "{r}");
     assert!(shop["bakers"][0].get("next").is_none() && shop["bakers"][0].get("next_error").is_none(), "{r}");
 }
+
+/// `/ci` is a screen, `/api/ci` its frame as JSON, and `POST /api/ci/rerun` the one write: it takes
+/// a JSON body only, refuses another site, and answers no other method.
+#[test]
+fn ci_by_concern_is_a_screen_a_frame_and_one_guarded_write() {
+    let s = start();
+    let (st, b) = request(&s, "GET", "/ci");
+    assert_eq!(st, 200, "{b}");
+    assert!(b.contains(">CI by concern</h1>"), "{b}");
+    let (st, r) = request(&s, "GET", "/api/ci");
+    assert_eq!(st, 200, "{r}");
+    let g: serde_json::Value = serde_json::from_str(body_of(&r)).unwrap();
+    assert!(g["bands"].is_array(), "{r}");
+    let (st, r) = request(&s, "GET", "/api/ci/facts");
+    assert_eq!(st, 200, "{r}");
+    let (st, r) = request(&s, "GET", "/api/ci/rerun");
+    assert_eq!(st, 405, "{r}");
+    assert!(r.contains("Allow: POST"), "{r}");
+    let (st, r) = request(&s, "POST", "/api/ci/rerun");
+    assert_eq!(st, 415, "{r}");
+    let body = r#"{"repo":"o/a","run_id":1,"kind":"check_run"}"#;
+    let (st, r) = raw(
+        &s,
+        &format!(
+            "POST /api/ci/rerun HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nSec-Fetch-Site: cross-site\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(st, 403, "{r}");
+    // a run no fact names is not sent anywhere
+    let (st, r) = raw(
+        &s,
+        &format!(
+            "POST /api/ci/rerun HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(st, 404, "{r}");
+}
