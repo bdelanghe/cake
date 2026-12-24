@@ -21,6 +21,7 @@ mod parts;
 mod pr_open;
 mod pr_slice;
 mod push_policy;
+mod queue;
 mod recall;
 mod remote_refs;
 mod shop_refresh;
@@ -2332,6 +2333,10 @@ fn main() -> Result<()> {
             };
             let parent = cake_core::wip_on_base::check(&repo, &wip, &base, how)?;
             println!("{wip} is one commit on {base} (its parent {parent})");
+        }
+        Some("queue") => {
+            // the patch queue (queue.rs): init, receive, push, list
+            queue::run(&args, as_json)?;
         }
         Some("where") => {
             // read-only (locate.rs): is this directory served, where is the plan, what is the wip, the next command
