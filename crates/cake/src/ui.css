@@ -28,26 +28,42 @@ pre{background:var(--icing);border:var(--b) solid var(--ink);border-radius:var(-
    the rest; when the text is enlarged past the budget the page scrolls, it never hides anything */
 .sprinkles{position:fixed;inset:0;width:100%;height:100%;z-index:0;opacity:var(--sprinkle-opacity);pointer-events:none}
 .shop{position:relative;z-index:1;min-height:100svh;display:flex;flex-direction:column;max-width:var(--shop-max);margin:0 auto}
-.awning{flex:none;height:var(--gap);background:repeating-linear-gradient(90deg,var(--awning) 0 var(--stripe),var(--cream) var(--stripe) calc(var(--stripe)*2));border-bottom:var(--b) solid var(--ink)}
-.sign{flex:none;display:flex;align-items:center;gap:calc(var(--gap)/2) var(--gap);flex-wrap:wrap;padding:calc(var(--gap)/2) var(--gap)}
+/* the awning (Bobby 2026-12-12: "the barkieries are the awning"): the shop's navigation is a
+   striped canopy across the top of the page, one panel per baker, scalloped along its edge, with
+   all his work and how cake works at its ends. Its stripes and lines are the same in either theme
+   (pastel stripes, --on-layer lines), so what is drawn on them keeps its contrast. The chosen
+   baker's panel is striped in --on-layer and carries a bar along its foot, so it is told by more
+   than colour; a screen reader hears it from aria-current. A page with no doors draws the canopy
+   alone. The scallops are half discs, one under each stripe, on the page's own colour. */
+.sign{flex:none;position:relative}
+.awning{position:relative;margin-bottom:calc(var(--stripe)/2 + var(--gap)/2);background:repeating-linear-gradient(90deg,var(--awning) 0 var(--stripe),var(--cream) var(--stripe) calc(var(--stripe)*2));border-bottom:var(--b) solid var(--on-layer)}
+div.awning{height:calc(var(--gap)*2)}
+.awning::after{content:"";position:absolute;left:0;right:0;top:100%;height:calc(var(--stripe)/2);pointer-events:none;background:radial-gradient(circle at 25% 0,var(--awning) calc(var(--stripe)/2 - var(--b)),var(--on-layer) calc(var(--stripe)/2 - var(--b)) calc(var(--stripe)/2),var(--page) calc(var(--stripe)/2)),radial-gradient(circle at 75% 0,var(--cream) calc(var(--stripe)/2 - var(--b)),var(--on-layer) calc(var(--stripe)/2 - var(--b)) calc(var(--stripe)/2),var(--page) calc(var(--stripe)/2));background-size:calc(var(--stripe)*2) 100%}
+.awning .doors{gap:0;flex-wrap:wrap;align-items:center;padding:calc(var(--gap)/2) var(--gap) calc(var(--gap)/2) calc(var(--face)*3.6 + var(--gap)*2)}
+.awning .doors a{position:relative;min-height:calc(var(--tap) + var(--gap));margin-left:calc(var(--b)*-1);padding:0 calc(var(--gap)/2);border:0;border-inline:var(--b) solid var(--on-layer);border-radius:0;background:none;color:var(--on-layer)}
+.awning .doors a[aria-current]{background:repeating-linear-gradient(90deg,var(--on-layer) 0 calc(var(--stripe)/2),var(--cream) calc(var(--stripe)/2) var(--stripe));color:var(--on-layer);box-shadow:inset 0 calc(var(--line)*-2) 0 var(--on-layer)}
+.awning .doors a.how{min-height:var(--tap);margin:0 calc(var(--gap)/2);border:var(--b) solid var(--on-layer);border-radius:var(--pill);background:var(--cream);color:var(--on-layer);box-shadow:none}
+.awning .doors a.how[aria-current]{box-shadow:inset 0 calc(var(--line)*-2) 0 var(--on-layer)}
+.awning .doors li:last-child{margin-left:auto}
+.awning a:focus-visible{outline-color:var(--on-layer);outline-offset:calc(var(--line)*-2)}
 .sign img{height:var(--face);width:auto}
 .name{font:800 var(--text-l)/1.2 var(--round);margin:0}
-/* the shop's name bursts out of the sign: bigger than the sign's own height, tilted, spilling up
-   over the awning, its sprinkles popping out in an arc over the top. It stays inside the page's edges, so no sprinkle of it is cut in half there.
-   It spills down into the main element only on a page whose heading is not drawn (.quiet, wide screens
-   only), so it never lands on words. It and its sprinkles take no clicks (the doors beside it
-   stay reachable), and the page never scrolls sideways for it */
+/* the shop's name is a sticker slapped on the awning's upper left corner (Bobby 2026-12-12:
+   "smaller like a sticker that is in ther upper left"): cream with the light ink in either theme,
+   tilted, overhanging the canopy's edge, its sprinkles popping out round it. The awning keeps
+   room for it, so it never covers a door; it and its sprinkles take no clicks, and the page never
+   scrolls sideways for it */
 html,body{overflow-x:clip}
-.sign .name{position:relative;z-index:3;pointer-events:none;line-height:0;margin:calc(var(--face)*.3) 0 calc(var(--gap)/2) 0}
-.sign .wordmark{height:calc(var(--face)*3.2);width:auto;rotate:calc(var(--tilt-l)*-1);scale:1.12;transform-origin:left center}
+.sign .name{position:absolute;left:var(--gap);top:calc(var(--gap)/3);z-index:3;pointer-events:none;line-height:0;margin:0;padding:calc(var(--gap)/3) calc(var(--gap)/2);background:var(--cream);border:var(--b) solid var(--on-layer);border-radius:var(--r);box-shadow:var(--drop);rotate:calc(var(--tilt-l)*-1)}
+.sign .wordmark{height:calc(var(--face)*1.6);width:auto}
 .ink-dark{display:none}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]) .ink-light{display:none}:root:not([data-theme="light"]) .ink-dark{display:inline}}
 :root[data-theme="dark"] .ink-light{display:none}:root[data-theme="dark"] .ink-dark{display:inline}
+.sign .name img.ink-light{display:inline}.sign .name img.ink-dark{display:none}
 .burst{position:absolute;inset:0;pointer-events:none}
-.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(8% + (var(--i) - 5.5)*(var(--i) - 5.5)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*var(--burst-spread));translate:calc((var(--i) - 5.5)*var(--gap)*.5) calc(var(--gap)*-2.4)}
+.burst i{position:absolute;left:calc(18% + var(--i)*6.5%);top:calc(8% + (var(--i) - 5.5)*(var(--i) - 5.5)*1.4%);width:calc(var(--gap)*.9);height:calc(var(--gap)*.38);border-radius:var(--pill);background:var(--wip);rotate:calc(var(--i)*var(--burst-spread));translate:calc((var(--i) - 5.5)*var(--gap)*.5) calc(var(--gap)*-.6)}
 .burst i:nth-child(4n+1){background:var(--iced)}.burst i:nth-child(4n+2){background:var(--bake)}.burst i:nth-child(4n+3){background:var(--serve)}
 .burst i:nth-child(3n){width:calc(var(--gap)*.5);height:calc(var(--gap)*.5)}
-.sign nav{margin-left:auto}
 .doors{display:flex;gap:calc(var(--gap)/2);flex-wrap:wrap;list-style:none;padding:0;margin:0}
 .doors a{display:inline-flex;align-items:center;gap:calc(var(--gap)/2);min-height:var(--tap);min-width:var(--tap);padding:0 var(--gap) 0 calc(var(--gap)/2);border:var(--b) solid var(--ink);border-radius:var(--pill);background:var(--icing);font:700 var(--text-m) var(--round);text-decoration:none;white-space:nowrap}
 .doors a[aria-current]{background:var(--ink);color:var(--page)}
@@ -108,6 +124,11 @@ svg[data-shoes="grape"]{--c-shoes:var(--accent-grape)}
 .day{min-height:0;display:flex;flex-direction:column}
 .feature{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;text-decoration:none}
 .cake-art.epic{width:auto;height:min(var(--day-h),var(--day-w));max-width:100%}
+/* the cake of the day waves from the shop's window, under the awning (Bobby 2026-12-12: "the cake
+   could just be waving in the window"): a pane with an arched top in the door's wood, glazing bars
+   behind the cake, and a sill under it. The window is drawn round the drawing, which stays
+   aria-hidden: the words beside it are what is read */
+.day .cake-art.epic{padding:calc(var(--gap)/2) var(--gap) 0;border:var(--plank) solid var(--door);border-bottom-width:var(--b);border-radius:calc(var(--cake)/2) calc(var(--cake)/2) var(--b) var(--b);background:linear-gradient(var(--door),var(--door)) 50% 0/var(--b) 100% no-repeat,linear-gradient(var(--door),var(--door)) 0 40%/100% var(--b) no-repeat,var(--icing);box-shadow:0 0 0 var(--b) var(--on-layer),0 var(--plank) 0 var(--b) var(--sign-board),0 var(--plank) 0 calc(var(--b)*2) var(--on-layer)}
 .words{display:block}
 .day-loud{display:block;font:900 var(--text-xl)/1.05 var(--round);text-transform:uppercase;letter-spacing:.02em;color:var(--loud);text-shadow:var(--line) var(--line) 0 var(--ink);transform:rotate(calc(var(--tilt-m)*-1));margin-bottom:var(--gap)}
 .day-kind{display:block;font:700 var(--text-s)/1.2 var(--round);color:var(--muted)}
@@ -223,17 +244,14 @@ main .slices>li{text-shadow:none}
  .cake-art.epic{height:min(var(--day-h-wide),var(--day-w-wide))}
  .shelf{align-self:end}
  .told .cake-art.epic{height:min(var(--day-h-told),var(--day-w-told))}
- .quiet .sign .name{margin-bottom:calc(var(--face)*-1.6)}
  .stand{grid-template-columns:minmax(0,1fr) minmax(0,1fr);grid-template-rows:minmax(0,1fr)}
  .cake-art.big{height:min(var(--big-h-wide),var(--big-w-wide))}
  .slice-art{width:min(calc(var(--cake)*1.5),70%,var(--slice-art-wide))}
 }
 @media (max-width:899px){
- /* a narrow screen is one column down the middle: the sign and its doors are centred, and on a
+ /* a narrow screen is one column down the middle: the awning's doors are centred, and on a
     screen of one thing so is its heading, over the centred cake; a page of words keeps its
     heading at the left edge with them */
- .sign{padding:calc(var(--gap)/3) var(--gap);justify-content:center}.sign nav{margin-left:0;width:100%}
- .sign .wordmark{transform-origin:center}
  .sign .doors{justify-content:center}
  main:has(>.day)>h1{text-align:center}
  .told{flex-direction:column;text-align:center}
@@ -249,7 +267,8 @@ main .slices>li{text-shadow:none}
  .served .plate{transform-origin:center bottom;animation:squash calc(var(--dur-squash)*var(--tempo)) ease-out both;animation-delay:calc((var(--at-squash) + var(--i)*var(--dur-beat))*var(--tempo))}
  .served .wedge{animation:land calc(var(--dur-land)*var(--tempo)) var(--ease-bounce) both;animation-delay:calc((var(--at-land) + var(--i)*var(--dur-beat))*var(--tempo))}
  .served .fork{animation:fork calc(var(--dur-fork)*var(--tempo)) var(--ease-spring) both;animation-delay:calc((var(--at-fork) + var(--i)*var(--dur-beat))*var(--tempo))}
- .feature .cake-art{animation:bob calc(var(--dur-bob)*var(--tempo)) ease-in-out infinite}
+ /* the cake in the window stays put and waves; asleep, its hanging hand swings gently */
+ .feature .cake-art .hand{transform-box:fill-box;transform-origin:top left;animation:wave calc(var(--dur-wave)*var(--tempo)*2) ease-in-out infinite}
  .sparkle{transform-box:fill-box;transform-origin:center;animation:twinkle calc(var(--dur-twinkle)*var(--tempo)) ease-in-out infinite}
  .sparkle:nth-of-type(2n){animation-delay:calc(var(--at-twinkle)*var(--tempo))}
  .eyes{transform-box:fill-box;transform-origin:center;animation:blink calc(var(--dur-blink)*var(--tempo)) infinite}
@@ -262,12 +281,11 @@ main .slices>li{text-shadow:none}
  .arrow:hover,.arrow:focus-visible{rotate:calc(var(--tilt-xxl)*-1)}.arrow.next:hover,.arrow.next:focus-visible{rotate:var(--tilt-xxl)}
  .doors a:hover{translate:0 calc(var(--gap)/-4)}
  .confetti i{animation:fall calc(var(--dur-fall)*var(--tempo)) linear both;animation-delay:calc(var(--i)*calc(var(--dur-stagger-confetti)*var(--tempo)))}
- .sign .wordmark{animation:boing calc(var(--dur-boing)*var(--tempo)) var(--ease-spring) both}
+ .sign .name{animation:boing calc(var(--dur-boing)*var(--tempo)) var(--ease-spring) both}
  .burst i{animation:pop calc(var(--dur-pop)*var(--tempo)) var(--ease-pop) both;animation-delay:calc((var(--at-pop) + var(--i)*var(--dur-stagger-burst))*var(--tempo))}
 }
 @keyframes boing{0%{scale:.6;rotate:var(--tilt-xl)}60%{scale:1.2;rotate:calc(var(--tilt-xl)*-1)}100%{scale:1.12;rotate:calc(var(--tilt-l)*-1)}}
 @keyframes pop{0%{translate:0 0;scale:0;opacity:0}100%{opacity:1}}
-@keyframes bob{50%{translate:0 -2%;rotate:var(--tilt-s)}}
 @keyframes wiggle{25%{rotate:calc(var(--tilt-xl)*-1)}75%{rotate:var(--tilt-xl)}}
 @keyframes blink{0%,94%,100%{scale:1}97%{scale:1 .1}}
 @keyframes wave{50%{rotate:var(--tilt-wave)}}
