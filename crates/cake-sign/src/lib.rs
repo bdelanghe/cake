@@ -297,7 +297,15 @@ fn nonce() -> Result<String> {
 /// Ask the Secure Enclave signer for Bobby's signature over `text` and verify it. The signer is
 /// any program with `chitin-se`'s interface; it is not trusted, its answer is checked against
 /// `root`. An answer that does not verify is an error, not a fall-through to another path.
+///
+/// A text the prompt cannot show whole is refused before the signer starts: it would hide part of
+/// what is signed, and a stricter signer refuses it with no prompt.
 pub fn touch_id(signer: &str, root: &str, text: &str) -> Result<Touch> {
+    let n = text.chars().count();
+    ensure!(
+        n <= GRANT_TEXT_MAX,
+        "not signed: the landing's text is {n} characters and the Touch ID prompt shows at most {GRANT_TEXT_MAX} whole. The repository or base branch name is too long; nothing was asked and nothing was sent"
+    );
     Ok(match se_sign(signer, SE_RECIPIENT, text)? {
         Se::Signed { nonce, sig } => {
             let p = verify_touch_id(root, text, &nonce, &sig)
@@ -1935,6 +1943,28 @@ mod tests {
             credentials: creds,
             url: Some("https://sign.example.test/cake-sign".into()),
             grant,
+        }
+    }
+
+    /// Names GitHub allows can make a landing's text longer than the prompt shows. It is refused
+    /// before the signer starts; one character less still reaches the signer.
+    #[test]
+    fn a_landing_text_the_prompt_cannot_show_whole_is_refused_before_the_signer() {
+        let d = tempfile::tempdir().unwrap();
+        let (signer, root) = (d.path().join("no-such-signer"), testkey::spki(&ROOT));
+        let at = |n: usize| touch_id(signer.to_str().unwrap(), &root, &"x".repeat(n));
+        // 300 gets as far as starting the signer, which is not there
+        assert!(matches!(at(GRANT_TEXT_MAX), Ok(Touch::Unavailable(_))));
+        let e = at(GRANT_TEXT_MAX + 1).err().unwrap().to_string();
+        assert!(e.contains("301 characters") && e.contains("nothing was asked"), "{e}");
+
+        let repo = format!("{}/{}", "o".repeat(39), "r".repeat(100));
+        let s = Statement::new(&repo, 1, HEAD, "squash", &"b".repeat(100), false).unwrap();
+        assert!(s.text().chars().count() > GRANT_TEXT_MAX);
+        let c = cfg(d.path(), Some(&signer));
+        for mode in [Mode::Auto, Mode::TouchId] {
+            let e = obtain(&s, d.path(), &c, &root, mode, 0, &mut Vec::new()).unwrap_err().to_string();
+            assert!(e.contains("nothing was asked"), "{mode:?}: {e}");
         }
     }
 
