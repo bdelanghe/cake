@@ -237,7 +237,7 @@ pub enum Order {
         lease: String,
         tip: String,
     },
-    /// `cake stand-push <repo> <wip branch> <lease> <tip> merges <default> <its head> content ...`:
+    /// `cake stand-push <repo> <wip branch> <lease> <tip> merges <default> <its head> was ...`:
     /// one leased fast-forward of a wip the default branch was merged into, from `lease` to `tip`.
     /// The content changes, so the text says by how much (`shown`) and is refused when that is no
     /// longer so. Bobby's own signature only (`STAND_SIGNER`), like a stand order.
@@ -388,9 +388,9 @@ pub fn parse(text: &str) -> Option<Order> {
                 tip: tip.to_string(),
             });
     }
-    // more words than those six: the merge form, whole, or no order
+    // more words than those six: the merge form, byte for byte, or no order
     if let ["cake", "stand-push", ..] = w.as_slice() {
-        return stand_merge::parse(&w);
+        return stand_merge::parse(text);
     }
     let (head, wip) = match w.as_slice() {
         [head @ .., "wip", c, "plan", _] if is_commit40(c) => (head, Some(c.to_string())),

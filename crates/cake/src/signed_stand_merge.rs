@@ -7,13 +7,17 @@
 //! listed and again when it is carried out:
 //!
 //! ```text
-//! cake stand-push <owner/repo> <wip branch> <old> <tip> merges <default> <its head> content differs old change 12 files +340 -20 new change 13 files +342 -25 beyond git merge 2 files new commits 1
+//! cake stand-push <owner/repo> <wip branch> <old> <tip> merges <default> <its head> was 12 files +340 -20 now 13 files +342 -25 undone 0 beyond merge 2 commits 1
 //! ```
 //!
-//! `old change` is what the wip changed against main before, `new change` what it changes against
-//! main at the tip. `beyond git merge` counts the files in which the tip is not simply git's own
-//! merge of `old` and main: conflicts someone solved, and any other edit made on the way. A tip that
-//! descends from `old` but undoes its work shows in the last two.
+//! `was` is what the wip changed against main before, `now` what it changes against main at the tip.
+//! `beyond merge` counts the files in which the tip is not simply git's own merge of `old` and main:
+//! conflicts someone solved, and any other edit made on the way. `undone` counts those among them
+//! that the wip had changed and that now hold main's version ([`Shown::undone`]). `commits` counts
+//! the commits neither side had.
+//!
+//! The text is held byte for byte ([`parse`]) and to the length the signing prompt shows whole
+//! ([`fits`]), so nothing in it can be out of the signer's sight.
 //!
 //! A binary that does not know this form finds no order in the text and sends nothing.
 
@@ -21,6 +25,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use cake_sign::GRANT_TEXT_MAX;
 
 use super::{Order, Target, comment, have_commit, is_commit40, is_stand_branch, origin_is, reason_first, remote_head, run};
 
@@ -46,11 +51,15 @@ pub struct Shown {
     /// origin's default branch, and the head of it the tip merges
     pub default: String,
     pub main: String,
-    /// the tip's tree is the old head's
-    pub same: bool,
     /// the wip's change against the default branch, at the old head and at the tip
     pub was: Size,
     pub now: Size,
+    /// files the old head changed since its common commit with `main`, that hold `main`'s version
+    /// (or are absent, as there) at the tip, and that git's own merge conflicts in or gives another
+    /// version. Work that `main` itself took in or took back is not counted: git's merge says the
+    /// same. Only a whole file's change is found: one dropped in part, or whose file `main` renamed,
+    /// is counted by `beyond` alone.
+    pub undone: usize,
     /// files in which the tip is not git's own merge of the old head and `main`
     pub beyond: usize,
     /// commits neither the old head nor `main` has
@@ -61,14 +70,8 @@ impl std::fmt::Display for Shown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "merges {} {} content {} old change {} new change {} beyond git merge {} files new commits {}",
-            self.default,
-            self.main,
-            if self.same { "same" } else { "differs" },
-            self.was,
-            self.now,
-            self.beyond,
-            self.commits
+            "merges {} {} was {} now {} undone {} beyond merge {} commits {}",
+            self.default, self.main, self.was, self.now, self.undone, self.beyond, self.commits
         )
     }
 }
@@ -78,18 +81,30 @@ fn text(repo: &str, branch: &str, lease: &str, tip: &str, shown: &Shown) -> Stri
     format!("cake stand-push {repo} {branch} {lease} {tip} {shown}")
 }
 
-/// The merge form in `w`, a stand-push text's words, or `None` when they are not exactly it: every
-/// fixed word in its place, and every number written the one way cake writes it.
-pub(super) fn parse(w: &[&str]) -> Option<Order> {
+/// Refuses a text the Touch ID prompt cannot show whole: it would hide part of what is signed.
+fn fits(text: &str) -> Result<()> {
+    let n = text.chars().count();
+    if n > GRANT_TEXT_MAX {
+        bail!(
+            "the order's text is {n} characters and the Touch ID prompt shows at most {GRANT_TEXT_MAX} whole: the repository or a branch name is too long for this form"
+        );
+    }
+    Ok(())
+}
+
+/// The merge form in `text`, or `None` when it is not exactly it: every fixed word in its place,
+/// every number written the one way cake writes it, one space between words and nothing around them.
+pub(super) fn parse(text: &str) -> Option<Order> {
+    let w: Vec<&str> = text.split(' ').collect();
     let [
         "cake", "stand-push", repo, branch, lease, tip,
         "merges", default, main,
-        "content", content,
-        "old", "change", was_files, "files", was_added, was_removed,
-        "new", "change", now_files, "files", now_added, now_removed,
-        "beyond", "git", "merge", beyond, "files",
-        "new", "commits", commits,
-    ] = w
+        "was", was_files, "files", was_added, was_removed,
+        "now", now_files, "files", now_added, now_removed,
+        "undone", undone,
+        "beyond", "merge", beyond,
+        "commits", commits,
+    ] = w.as_slice()
     else {
         return None;
     };
@@ -112,14 +127,14 @@ pub(super) fn parse(w: &[&str]) -> Option<Order> {
     let shown = Shown {
         default: default.to_string(),
         main: main.to_string(),
-        same: *content == "same",
         was: size(was_files, was_added, was_removed)?,
         now: size(now_files, now_added, now_removed)?,
+        undone: undone.parse().ok()?,
         beyond: beyond.parse().ok()?,
         commits: commits.parse().ok()?,
     };
-    // one text per order: `012`, `+-3` or a third word for the content is no order
-    (text(&repo, &branch, &lease, &tip, &shown) == w.join(" ")).then_some(Order::StandPushMerge {
+    // one text per order, byte for byte: `012`, `+-3`, a tab or a line break inside a name is no order
+    (self::text(&repo, &branch, &lease, &tip, &shown) == text).then_some(Order::StandPushMerge {
         repo,
         branch,
         lease,
@@ -131,8 +146,11 @@ pub(super) fn parse(w: &[&str]) -> Option<Order> {
 /// A tip every check holds, with what is needed to show it and to push it.
 struct Checked {
     shown: Shown,
-    /// the files `shown.beyond` counts
+    /// the tip's tree is the old head's
+    same: bool,
+    /// the files `shown.beyond` counts, and those of them `shown.undone` counts
     beyond: BTreeSet<String>,
+    undone: BTreeSet<String>,
     trunks: Vec<String>,
 }
 
@@ -226,28 +244,40 @@ fn check(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str) -> Result
     }
     let (merged, conflicted) = cake_core::stand::github_merge(clone, lease, &main)?;
     let mut beyond: BTreeSet<String> = conflicted.into_iter().collect();
-    let differ = run(
-        clone,
-        "git",
-        &["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", &merged, tip],
-    )?;
-    beyond.extend(differ.split('\0').filter(|p| !p.is_empty()).map(String::from));
+    beyond.extend(differing(clone, &merged, tip)?);
+    // changed by the wip, not git's own merge, and no different from main at the tip
+    let (touched, kept) = (differing(clone, base, lease)?, differing(clone, &main, tip)?);
+    let undone: BTreeSet<String> =
+        beyond.iter().filter(|p| touched.contains(*p) && !kept.contains(*p)).cloned().collect();
     let tree = |c: &str| {
         cake_core::tree::tree_of(clone, c).with_context(|| format!("read the tree of {c} in {}", clone.display()))
     };
     Ok(Checked {
         shown: Shown {
-            same: tree(lease)? == tree(tip)?,
             was: size(clone, base, lease)?,
             now: size(clone, &main, tip)?,
+            undone: undone.len(),
             beyond: beyond.len(),
             commits: new.len(),
             default,
             main,
         },
+        same: tree(lease)? == tree(tip)?,
         beyond,
+        undone,
         trunks,
     })
+}
+
+/// The files whose content or mode is not the same in `a` and `b`, those only one of them has
+/// included.
+fn differing(clone: &Path, a: &str, b: &str) -> Result<BTreeSet<String>> {
+    let out = run(
+        clone,
+        "git",
+        &["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", a, b],
+    )?;
+    Ok(out.split('\0').filter(|p| !p.is_empty()).map(String::from).collect())
 }
 
 /// Refuses a clone in which git may answer ancestry from something other than the commits.
@@ -335,6 +365,7 @@ pub fn list(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str) -> Res
     let c = check(t, repo, branch, lease, tip)?;
     let s = &c.shown;
     let order = text(repo, branch, lease, tip, s);
+    fits(&order)?;
     if !matches!(super::parse(&order), Some(Order::StandPushMerge { .. })) {
         bail!("{order:?} would not be read as an order, so there is none");
     }
@@ -345,17 +376,19 @@ pub fn list(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str) -> Res
         )),
         comment(&format!(
             "its content {} the old head's; its change against {} was {} and is {}",
-            if s.same { "is" } else { "differs from" },
+            if c.same { "is" } else { "differs from" },
             s.default,
             s.was,
             s.now
         )),
         comment(&format!(
-            "in {} files the tip is not git's own merge (a conflict that was solved, or another edit); read those before signing",
-            s.beyond
+            "in {} files the tip is not git's own merge (a conflict that was solved, or another edit), and in {} of them the wip's change is gone and {}'s version stands; read those before signing",
+            s.beyond, s.undone, s.default
         )),
     ];
-    out.extend(c.beyond.iter().map(|p| comment(&format!("  {p}"))));
+    out.extend(c.beyond.iter().map(|p| {
+        comment(&format!("  {p}{}", if c.undone.contains(p) { " (undone)" } else { "" }))
+    }));
     out.push(comment(&format!(
         "signed-serve checks all of it again and sends nothing when the wip, {} or a number moved",
         s.default
@@ -365,7 +398,12 @@ pub fn list(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str) -> Res
 }
 
 /// Carry out bobby's merge-form order in `t`'s clone; the reply. An `Err` is a refusal with nothing
-/// sent: a check fails ([`check`]), or what it finds now is not what the signed text says.
+/// sent: the text is too long to be shown whole, a check fails ([`check`]), or what it finds now is
+/// not what the signed text says. An order whose tip origin already holds (its own push, answered
+/// by a reply that was lost) is answered "already there".
+///
+/// When git reports a failed push, origin is read again before anything is said of it: the
+/// connection can drop after origin took the push.
 ///
 /// The push is git's, not the API's: the merge's trees and blobs are only in the clone. It goes
 /// through `wip_push_args`, whose lease is the exact old head. Descent is checked first, so the
@@ -373,6 +411,11 @@ pub fn list(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str) -> Res
 /// was read. The default branch can still move in that moment; the push is then a fast-forward onto
 /// a head one step old, and the next stand catches up.
 pub(super) fn carry_out(t: &Target, repo: &str, branch: &str, lease: &str, tip: &str, signed: &Shown) -> Result<String> {
+    fits(&text(repo, branch, lease, tip, signed))?;
+    if remote_head(t, branch)?.as_deref() == Some(tip) {
+        origin_is(t, repo)?;
+        return Ok(format!("{repo} {branch}: already there: origin holds {tip}, so there was nothing to push"));
+    }
     let c = check(t, repo, branch, lease, tip)?;
     if c.shown != *signed {
         bail!("the signed order says `{signed}`, and it is now `{}`", c.shown);
@@ -387,7 +430,23 @@ pub(super) fn carry_out(t: &Target, repo: &str, branch: &str, lease: &str, tip: 
         },
         &c.trunks,
     )?;
-    run(&t.clone, "git", &push.iter().map(String::as_str).collect::<Vec<_>>())?;
+    if let Err(e) = run(&t.clone, "git", &push.iter().map(String::as_str).collect::<Vec<_>>()) {
+        let why: String = reason_first(&e).chars().take(300).collect();
+        let unknown = |found: &str| {
+            format!(
+                "{repo} {branch}: it is unknown whether the push of {tip} arrived: git reported an error and {found}; look at the branch before ordering again. git said: {why}"
+            )
+        };
+        return match remote_head(t, branch) {
+            Ok(Some(c)) if c == tip => Ok(format!(
+                "{repo} {branch}: already there: origin holds {tip}, though git reported an error for the push: {why}"
+            )),
+            Ok(Some(c)) if c == lease => bail!("origin still holds the old head {lease}; git said: {why}"),
+            Ok(Some(c)) => Ok(unknown(&format!("origin now holds {c}, neither the old head nor the tip"))),
+            Ok(None) => Ok(unknown("origin now has no such branch")),
+            Err(_) => Ok(unknown("origin could not be read again")),
+        };
+    }
     // git accepted it, so it was made: the read-back only adds a warning
     let done = format!("{repo} {branch}: pushed {lease} -> {tip} (a fast-forward that merges {} {})", signed.default, signed.main);
     Ok(match remote_head(t, branch) {
@@ -413,8 +472,49 @@ mod tests {
 
     fn order() -> String {
         format!(
-            "cake stand-push o/r wip/bob {OLD} {TIP} merges main {MAIN} content differs old change 12 files +340 -20 new change 13 files +342 -25 beyond git merge 2 files new commits 1"
+            "cake stand-push o/r wip/bob {OLD} {TIP} merges main {MAIN} was 12 files +340 -20 now 13 files +342 -25 undone 0 beyond merge 2 commits 1"
         )
+    }
+
+    /// An ordinary order fits the signing prompt, with a long repository name and large numbers
+    /// too; one character over is refused.
+    #[test]
+    fn a_merge_form_fits_the_signing_prompt_or_is_refused() {
+        let long = order()
+            .replace("o/r", "example-org/some-longer-service")
+            .replace("wip/bob", "wip/bdelanghe")
+            .replace("12 files +340 -20", "1234 files +123456 -98765")
+            .replace("13 files +342 -25", "1235 files +123457 -98766")
+            .replace("undone 0 beyond merge 2 commits 1", "undone 123 beyond merge 234 commits 345");
+        assert_eq!((order().len(), long.len()), (240, 296));
+        for ok in [order(), long.clone()] {
+            assert!(super::super::parse(&ok).is_some(), "{ok}");
+            assert!(fits(&ok).is_ok(), "{ok}");
+        }
+        let at = |n: usize| long.replace("wip/bdelanghe", &format!("wip/bdelanghe{}", "x".repeat(n - long.len())));
+        assert!(fits(&at(GRANT_TEXT_MAX)).is_ok());
+        let e = fits(&at(GRANT_TEXT_MAX + 1)).unwrap_err().to_string();
+        assert!(e.contains("is 301 characters and the Touch ID prompt shows at most 300 whole"), "{e}");
+    }
+
+    /// Only the bytes cake writes are an order: white space that would push words out of the
+    /// signer's sight is not read past.
+    #[test]
+    fn a_merge_form_with_other_white_space_is_not_an_order() {
+        let ok = order();
+        for bad in [
+            ok.replacen(" was ", "  was ", 1),
+            ok.replacen(" was ", &format!("{}was ", " ".repeat(400)), 1),
+            ok.replacen(" was ", "\twas ", 1),
+            ok.replacen(" was ", "\nwas ", 1),
+            ok.replacen(" was ", " \r\n was ", 1),
+            ok.replacen(" was ", "\u{a0}was ", 1),
+            format!(" {ok}"),
+            format!("{ok} "),
+            format!("{ok}\n"),
+        ] {
+            assert_eq!(super::super::parse(&bad), None, "{bad:?}");
+        }
     }
 
     #[test]
@@ -433,9 +533,9 @@ mod tests {
                 shown: Shown {
                     default: "main".into(),
                     main: MAIN.into(),
-                    same: false,
                     was: Size { files: 12, added: 340, removed: 20 },
                     now: Size { files: 13, added: 342, removed: 25 },
+                    undone: 0,
                     beyond: 2,
                     commits: 1,
                 },
@@ -453,11 +553,11 @@ mod tests {
         let ok = order();
         for (from, to) in [
             // a word missing, added or changed
-            (" new commits 1", ""),
-            (" new commits 1", " new commits 1 now"),
+            (" commits 1", ""),
+            (" commits 1", " commits 1 now"),
             ("merges main", "contains main"),
-            ("content differs", "content other"),
-            ("content differs ", ""),
+            (" undone 0", ""),
+            ("undone 0", "undone none"),
             // a number written another way
             ("12 files", "012 files"),
             ("12 files", "+12 files"),
