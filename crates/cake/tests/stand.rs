@@ -1031,6 +1031,94 @@ fn flatten_carries_a_real_conflict_to_a_side_ref_with_a_decision_list() {
     );
 }
 
+/// `file` is `base` on main and in the wip's history; then the wip makes it `wip` and main `main`.
+fn both_write(w: &W, file: &str, base: &str, wip: &str, main: &str) {
+    git(&w.seed, &["checkout", "-q", "main"]);
+    if let Some(d) = Path::new(file).parent() {
+        std::fs::create_dir_all(w.seed.join(d)).unwrap();
+    }
+    commit(&w.seed, file, base, "main: the file");
+    git(&w.seed, &["checkout", "-q", "wip/bob"]);
+    git(&w.seed, &["merge", "-q", "--no-edit", "main"]);
+    commit(&w.seed, file, wip, "wip: the file");
+    git(&w.seed, &["checkout", "-q", "main"]);
+    commit(&w.seed, file, main, "main: the file again");
+    git(&w.seed, &["push", "-q", "origin", "main", "wip/bob"]);
+    git(&w.work, &["pull", "-q", "--ff-only"]);
+    w.fetch();
+}
+
+const R1: &str = "{\"n\":1}\n";
+
+#[test]
+fn records_both_sides_appended_are_all_kept_by_a_flatten() {
+    let w = world();
+    let (wip, main) = (format!("{R1}{{\"n\":2}}\n"), format!("{R1}{{\"n\":3}}\n"));
+    both_write(&w, "sub/.qual", R1, &wip, &main);
+    let before = w.refs();
+    let (ok, j) = json(&w.work, &["--flatten"]);
+    assert!(ok, "the prediction is clean: {j}");
+    assert_eq!(j["rebase"]["conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(j["rebase"]["flatten"]["kept_both"][0], "sub/.qual");
+    assert_eq!(w.refs(), before);
+    let predicted = j["rebase"]["predicted_tree"].as_str().unwrap().to_string();
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["tree_matches"], true);
+    assert_eq!(git(&w.work, &["rev-parse", "HEAD^{tree}"]), predicted);
+    assert_eq!(
+        std::fs::read_to_string(w.work.join("sub/.qual")).unwrap(),
+        format!("{R1}{{\"n\":3}}\n{{\"n\":2}}\n")
+    );
+    assert_eq!(git(&w.work, &["show", "HEAD:a.txt"]), "a\nwip a");
+    assert_eq!(git(&w.work, &["status", "--porcelain"]), "");
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(ok, "{j}");
+    assert_eq!(j["rebase"]["noop"], true);
+}
+
+#[test]
+fn a_records_conflict_that_is_not_only_appends_stays_a_conflict() {
+    let two = format!("{R1}{{\"n\":2}}\n");
+    let three = format!("{R1}{{\"n\":3}}\n");
+    for (why, file, wip, main) in [
+        ("the wip removed a record", ".qual", "{\"n\":2}\n", three.as_str()),
+        ("main removed a record", ".qual", two.as_str(), "{\"n\":3}\n"),
+        ("not JSON", ".qual", "{\"n\":1}\nnot json\n", three.as_str()),
+        ("another name", "x.qual", two.as_str(), three.as_str()),
+    ] {
+        let w = world();
+        both_write(&w, file, R1, wip, main);
+        let before = heads(&w);
+        let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+        assert!(!ok, "{why}: {j}");
+        assert_eq!(j["rebase"]["conflicts"][0]["files"][0], file, "{why}");
+        assert!(j["applied"].is_null(), "{why}");
+        assert_eq!(heads(&w), before, "{why}");
+    }
+}
+
+#[test]
+fn settled_records_are_not_asked_about_beside_a_real_conflict() {
+    let w = world();
+    let (wip, main) = (format!("{R1}{{\"n\":2}}\n"), format!("{R1}{{\"n\":3}}\n"));
+    both_write(&w, ".qual", R1, &wip, &main);
+    real_conflict(&w);
+    let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+    assert!(!ok, "{j}");
+    let files = j["rebase"]["conflicts"][0]["files"].as_array().unwrap();
+    assert_eq!(files, &[Value::from("a.txt")]);
+    on_side(&w, "decided\n\nCake-Resolved: a.txt = wip", |d| {
+        write(d, "a.txt", "a\nwip a\n")
+    });
+    let (ok, j) = resolve(&w);
+    assert!(ok, "{j}");
+    assert_eq!(
+        std::fs::read_to_string(w.work.join(".qual")).unwrap(),
+        format!("{R1}{{\"n\":3}}\n{{\"n\":2}}\n")
+    );
+}
+
 #[test]
 fn an_untouched_side_ref_is_not_a_resolution() {
     // modify/delete: the side ref holds the stand's file with no conflict markers in it

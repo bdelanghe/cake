@@ -57,7 +57,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// The lines of a text, without their newlines (a last line without one counts too).
-fn lines_of(b: &[u8]) -> Vec<&[u8]> {
+pub(super) fn lines_of(b: &[u8]) -> Vec<&[u8]> {
     let mut v: Vec<&[u8]> = b.split(|c| *c == b'\n').collect();
     if v.last().is_some_and(|l| l.is_empty()) {
         v.pop();
