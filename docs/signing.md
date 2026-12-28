@@ -407,6 +407,57 @@ back. Anything else is refused, and nothing is sent. Tested by
 and only the git calls of a pass with no order) and `a_stand_push_order_that_fails_a_check_sends_nothing`
 in `crates/cake/tests/signed.rs`.
 
+### A wip main was merged into (`cake stand-push … merges …`)
+
+A wip can also be stood by merging the default branch into it. Then nothing of its history is
+replaced, so the push is a plain fast-forward, but the content changes. This is a second form of the
+order, with its own longer text:
+
+```text
+cake stand-push <owner/repo> <wip branch> <old> <tip> merges <default> <its head> content differs old change 12 files +340 -20 new change 13 files +342 -25 beyond git merge 2 files new commits 1
+```
+
+`cake signed-orders --stand-push --merge --targets T --repo o/r --wip wip/<name> --lease <old> --tip
+<tip>` makes every check below in the target's clone and prints that line, or says why there is none.
+What the text says, all of it under the signature:
+
+- `merges <default> <its head>`: the branch that was merged and the commit it was at.
+- `content differs` (or `same`): whether the tip's tree is the old head's.
+- `old change` and `new change`: the wip's change against the default branch before and after. Files
+  are counted as text and a rename as a removal and an addition.
+- `beyond git merge`: the files in which the tip is not git's own merge of the old head and the
+  default branch: a conflict someone (or cake) solved, or any other edit. 0 means git's merge and
+  nothing else. A tip that descends from the old head but undoes work, the wip's or main's, shows
+  here and in `new change`. The `#` lines above the order name these files; they are not signed.
+- `new commits`: commits neither the old head nor the default branch has.
+
+`cake signed-serve` carries it out only on Bobby's own signature. It makes the same checks again
+against origin as it is then, and sends nothing unless all hold:
+
+1. the branch is a `wip/*` branch and no trunk, and origin and GitHub both name the order's repository;
+2. the serving clone is not shallow and has no replace refs or grafts, so ancestry read there is real;
+3. origin holds exactly `<old>` for the wip;
+4. the tip, which must be in the clone or given by origin by its id, descends from `<old>` and
+   contains the head origin has for the default branch now;
+5. the tip is itself the merge: two parents, the first `<old>` or a descendant of it, the second that head;
+6. `<old>` and that head have diverged, from one best common commit;
+7. no added commit is signed: a wip is unsigned, what is served from it is signed;
+8. each added commit's author and committer addresses are already on a commit of the wip. An address
+   is not proof of a person; this keeps someone else's commits from being swept in;
+9. every word and number is what the signed text says.
+
+The push is git's, through the clone's hooks: the merged trees are only in the clone, so the API
+route of the first form cannot make them. It carries a lease on exactly `<old>`. Descent is checked
+first, so the lease can drop nothing; it makes origin refuse when the wip moved after it was read. If
+the default branch moves in that moment, the push is still a fast-forward, one step behind. A
+repository that refuses unsigned commits refuses the push, and nothing moves. The result is a wip of
+more than one commit, so slices are served from it only once it is flattened again. A cake that does
+not know this form answers "not an order". Tested by
+`bobbys_stand_push_order_fast_forwards_a_wip_main_was_merged_into`,
+`a_merge_stood_wip_that_fails_a_check_gets_no_order_and_is_not_pushed`,
+`a_merge_form_order_that_no_longer_says_what_is_there_sends_nothing` and
+`a_merge_form_order_shows_solved_conflicts_and_undone_work` in `crates/cake/tests/signed.rs`.
+
 ## Unattended wip push: the one thing in Empathic cake pushes without a signature
 
 A `cake watch` entry for an Empathic repository may declare `unattended_wip_push = "wip/bdelanghe"`. Then, and only in a watch

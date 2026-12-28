@@ -874,9 +874,9 @@ fn github_merge_conflicts(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> 
     Ok(github_merge(repo, a, b)?.1)
 }
 
-/// GitHub's merge of `a` and `b` (see [`github_merge_conflicts`]): the tree git writes, which
+/// GitHub's merge of `a` and `b` (see `github_merge_conflicts`): the tree git writes, which
 /// holds conflict markers in the conflicted files, and those files.
-fn github_merge(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>)> {
+pub fn github_merge(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>)> {
     if info_attributes_set_merge(repo)? {
         bail!(
             "$GIT_DIR/info/attributes sets a merge attribute, which git reads whatever the attribute source, so GitHub's view of the merge cannot be checked here: move it to .gitattributes"
