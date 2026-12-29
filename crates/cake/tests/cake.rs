@@ -635,6 +635,60 @@ fn a_cake_that_is_not_iced_says_so_in_json_and_exits_nonzero() {
     assert!(!v["crumbs"].as_array().unwrap().is_empty());
 }
 
+/// GitHub ignores `merge=union`, so two slices on the trunk that both add a record to one `.qual`
+/// cannot both land as they are. `ice` names the pair and the file and still ices. Slices that
+/// stand on each other are not compared, and what two slices share below them is no conflict.
+#[test]
+fn ice_names_two_slices_that_conflict_on_github() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "me@x"]);
+    git(p, &["config", "user.name", "me"]);
+    git(p, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(p.join(".gitattributes"), "*.qual merge=union\n").unwrap();
+    std::fs::write(p.join(".qual"), "{\"n\":1}\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "base"]);
+    git(p, &["checkout", "-qb", "wip"]);
+    std::fs::write(p.join(".qual"), "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n{\"n\":4}\n").unwrap();
+    std::fs::write(p.join("c.txt"), "c\n").unwrap();
+    git(p, &["commit", "-qam", "wip"]);
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "wip c"]);
+    let ice = |b: &str, c: &str| {
+        let slice = |id: &str, base: &str, take: &str| {
+            format!("[[slice]]\nid='{id}'\nbase='{base}'\ntake=['{take}']\n")
+        };
+        let plan = format!(
+            "{}{}{}[fridge]\ntake=['.qual:+4']\n",
+            slice("a", "main", ".qual:+2"),
+            slice("b", b, ".qual:+3"),
+            slice("c", c, "c.txt")
+        );
+        std::fs::write(p.join("plan.toml"), plan).unwrap();
+        let (ok, v) = cake_json(p, &["ice"]);
+        assert!(ok && v["iced"] == true, "{v}");
+        let o = cake_bin()
+            .current_dir(p)
+            .args(["ice", "--check", "--repo", ".", "--wip", "wip", "--plan", "plan.toml"])
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "a warning, never a refusal");
+        (v["github_conflicts"].clone(), String::from_utf8(o.stderr).unwrap())
+    };
+    // each on the trunk
+    let (v, err) = ice("main", "main");
+    assert_eq!(v, serde_json::json!([{"slices": ["a", "b"], "files": [".qual"]}]));
+    assert!(err.contains("warning: slices a and b") && err.contains("conflict in .qual."), "{err}");
+    // b on a, and c on a beside it: nothing to say
+    for c in ["b", "a", "main"] {
+        let (v, err) = ice("a", c);
+        assert!(v.is_null(), "c on {c}: {v}");
+        assert!(!err.contains("warning"), "c on {c}: {err}");
+    }
+}
+
 /// When the wip moves past its plan, `crumbs --propose` says which draft slices would claim the new
 /// hunks: text only, which ices once someone adds it.
 #[test]

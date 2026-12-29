@@ -271,6 +271,68 @@ pub fn dependencies(
     })
 }
 
+/// Two slices that do not stand on each other, and the files GitHub's merge of them conflicts on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Clash {
+    pub slices: [String; 2],
+    pub files: Vec<String>,
+}
+
+impl std::fmt::Display for Clash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [a, b] = &self.slices;
+        write!(
+            f,
+            "warning: slices {a} and {b} do not stand on each other and GitHub cannot merge both: they conflict in {}. Once one lands, the other's pull request conflicts (GitHub ignores merge drivers such as merge=union in .gitattributes). Stand one on the other, or keep their lines apart",
+            self.files.join(", ")
+        )
+    }
+}
+
+/// Every [`Clash`] of an iced cut, merged as GitHub merges ([`crate::stand::github_merge`]). Each
+/// slice is one commit on the slice it stands on, so what two slices share below them is no
+/// conflict. Two slices of which one stands on the other are not compared. Writes objects only.
+pub fn github_conflicts(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<Vec<Clash>> {
+    let chains: Vec<Vec<usize>> = (0..cut.slices.len()).map(|i| cut.chain_of(i)).collect();
+    // a slice stands only on earlier ones
+    let apart: Vec<(usize, usize)> = (0..chains.len())
+        .flat_map(|j| (0..j).map(move |i| (i, j)))
+        .filter(|(i, j)| !chains[*j].contains(i))
+        .collect();
+    if apart.is_empty() {
+        return Ok(vec![]);
+    }
+    let (us, owned) = tree::resolved(repo, base, wip, cut)?;
+    let who = [
+        ("GIT_AUTHOR_NAME", "cake"),
+        ("GIT_AUTHOR_EMAIL", "cake@localhost"),
+        ("GIT_AUTHOR_DATE", "@0 +0000"),
+        ("GIT_COMMITTER_NAME", "cake"),
+        ("GIT_COMMITTER_EMAIL", "cake@localhost"),
+        ("GIT_COMMITTER_DATE", "@0 +0000"),
+    ];
+    let mut commits: Vec<String> = vec![];
+    for (i, parent) in cut.parents().into_iter().enumerate() {
+        let owners: Vec<&str> = chains[i].iter().map(|&j| cut.slices[j].id.as_str()).collect();
+        let tree = tree::tree_of_owners(repo, base, &us, &owned, &owners)?;
+        let on = match parent {
+            Some(p) => commits[p].clone(),
+            None => tree::rev(repo, base)?,
+        };
+        let args = ["commit-tree", "--no-gpg-sign", &tree, "-p", &on, "-m", &cut.slices[i].id];
+        commits.push(tree::git(repo, &args, &who, None)?.trim().to_string());
+    }
+    let mut out = vec![];
+    for (i, j) in apart {
+        let (_, files) = crate::stand::github_merge(repo, &commits[i], &commits[j])?;
+        if !files.is_empty() {
+            let slices = [i, j].map(|k| cut.slices[k].id.clone());
+            out.push(Clash { slices, files });
+        }
+    }
+    Ok(out)
+}
+
 /// `ice` for a caller that already resolved (so a verb diffs and resolves once).
 pub fn ice_with(
     repo: &Path,
