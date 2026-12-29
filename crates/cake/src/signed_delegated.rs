@@ -228,7 +228,7 @@ fn scope_acts(cake: &str, targets: &Targets, o: &Order, plans: &crate::signed_pl
             }
             Ok(plan_acts(&s))
         }
-        Order::Stand { .. } | Order::StandPush { .. } => {
+        Order::Stand { .. } | Order::StandPush { .. } | Order::StandPushMerge { .. } => {
             bail!("a stand order is bobby's own, never delegated")
         }
         Order::UpToMain { .. } => bail!("an up-to-main order is never delegated"),

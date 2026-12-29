@@ -2670,6 +2670,324 @@ fn signed_orders_stand_push_prints_the_one_order_line() {
     }
 }
 
+/// origin's wip/bob (main + two commits), then main moves on origin by one commit that gives `file`
+/// the content `text`. Returns (origin's wip/bob, origin's main); nothing is stood yet.
+fn wip_behind_main(w: &World, file: &str, text: &str) -> (String, String) {
+    let (old, _) = two_commit_wip_and_its_flatten(w);
+    git(&w.work, &["checkout", "-q", "main"]);
+    std::fs::write(w.work.join(file), text).unwrap();
+    git(&w.work, &["add", file]);
+    git(&w.work, &["commit", "-qm", "main: moves"]);
+    git(&w.work, &["push", "-q", "origin", "main"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    (old, git(&w.work, &["rev-parse", "main"]))
+}
+
+/// `from` with main merged into it, made on no branch.
+fn main_merged_into(w: &World, from: &str) -> String {
+    git(&w.work, &["checkout", "-q", "--detach", from]);
+    git(&w.work, &["merge", "-q", "--no-ff", "-m", "Merge main", "main"]);
+    let tip = git(&w.work, &["rev-parse", "HEAD"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    tip
+}
+
+fn list_stand_merge(w: &World, old: &str, tip: &str) -> std::process::Output {
+    let t = w.targets.to_str().unwrap();
+    cake(w, &["signed-orders", "--stand-push", "--merge", "--targets", t, "--repo", "o/r", "--wip", "wip/bob", "--lease", old, "--tip", tip])
+}
+
+/// What `signed-orders --stand-push --merge` prints: its `#` lines, and the one order line.
+fn stand_merge_order(w: &World, old: &str, tip: &str) -> (String, String) {
+    let o = list_stand_merge(w, old, tip);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    let (said, order): (Vec<&str>, Vec<&str>) = out.lines().partition(|l| l.starts_with('#'));
+    assert_eq!(order.len(), 1, "{out}");
+    (said.join("\n"), order[0].to_string())
+}
+
+fn order_from(w: &World, id: &str, from: &str, order: &str) -> String {
+    inbox(w, &[serde_json::json!({"msg_id": id, "from": from, "text": order})]);
+    let said = served_lines(w);
+    assert!(said.contains(&format!("chitin ack {id} done")), "{said}");
+    said
+}
+
+fn origins_wip(w: &World) -> String {
+    git(&w.origin, &["rev-parse", "refs/heads/wip/bob"])
+}
+
+/// The merge form of a stand-push: main was merged into the wip, so its content changed, and the
+/// line says what. From bobby it is one fast-forward of origin's wip; from anyone else nothing is
+/// sent; a second time, the answer is that origin already holds the tip.
+#[test]
+fn bobbys_stand_push_order_fast_forwards_a_wip_main_was_merged_into() {
+    let w = world();
+    let (old, main) = wip_behind_main(&w, "d.txt", "d\n");
+    let tip = main_merged_into(&w, &old);
+    let (said, order) = stand_merge_order(&w, &old, &tip);
+    // the wip: a.txt, b.txt, .qual, the plan and c.txt; main's own d.txt is no change of the wip's
+    assert_eq!(
+        order,
+        format!(
+            "cake stand-push o/r wip/bob {old} {tip} merges main {main} was 5 files +16 -0 now 5 files +16 -0 undone 0 beyond merge 0 commits 1"
+        )
+    );
+    assert!(said.contains("a fast-forward"), "{said}");
+    assert_eq!(origins_wip(&w), old, "listing sends nothing");
+
+    let out = order_from(&w, "m1", "claude-break-glass", &order);
+    assert!(out.contains("only bobby's own signature"), "{out}");
+    assert_eq!(origins_wip(&w), old, "nothing was sent");
+
+    let out = order_from(&w, "m2", "bobby", &order);
+    assert_eq!(origins_wip(&w), tip, "{out}");
+    assert!(
+        out.contains(&format!("o/r wip/bob: pushed {old} -> {tip} (a fast-forward that merges main {main})")),
+        "{out}"
+    );
+    assert_eq!(
+        git(&w.origin, &["for-each-ref", "--format=%(refname) %(objectname)"]),
+        format!("refs/heads/main {main}\nrefs/heads/wip/bob {tip}"),
+        "nothing else moved"
+    );
+
+    let out = order_from(&w, "m3", "bobby", &order);
+    assert!(out.contains(&format!("o/r wip/bob: already there: origin holds {tip}")), "{out}");
+    assert!(!out.contains("moved") && !out.contains("nothing was sent"), "{out}");
+    assert_eq!(origins_wip(&w), tip);
+}
+
+/// A push git reports as failed is answered by what origin holds afterwards: the tip (the answer
+/// was lost), the old head, another commit, or nothing that can be read. A pre-push hook in the
+/// serving clone stands in for each.
+#[test]
+fn a_merge_form_push_that_fails_is_answered_by_what_origin_holds_then() {
+    let w = world();
+    let (old, _) = wip_behind_main(&w, "d.txt", "d\n");
+    let tip = main_merged_into(&w, &old);
+    let (_, order) = stand_merge_order(&w, &old, &tip);
+    let theirs = git(&w.work, &["commit-tree", &format!("{old}^{{tree}}"), "-p", &old, "-m", "wip: later"]);
+    git(&w.work, &["push", "-q", "origin", &format!("{theirs}:refs/heads/other")]);
+    let hook = w.work.join(".git/hooks/pre-push");
+    let origin = w.origin.display().to_string();
+    let back = || git(&w.origin, &["update-ref", "refs/heads/wip/bob", &old]);
+
+    script(&hook, "#!/bin/sh\nexit 1\n");
+    let out = order_from(&w, "m1", "bobby", &order);
+    assert!(out.contains(&format!("nothing was sent: origin still holds the old head {old}")), "{out}");
+    assert_eq!(origins_wip(&w), old);
+
+    script(
+        &hook,
+        &format!("#!/bin/sh\ngit push -q --no-verify '{origin}' {tip}:refs/heads/wip/bob\nexit 1\n"),
+    );
+    let out = order_from(&w, "m2", "bobby", &order);
+    assert!(out.contains(&format!("already there: origin holds {tip}, though git reported an error")), "{out}");
+    assert!(!out.contains("nothing was sent"), "{out}");
+    assert_eq!(origins_wip(&w), tip);
+    back();
+
+    script(
+        &hook,
+        &format!("#!/bin/sh\ngit --git-dir='{origin}' update-ref refs/heads/wip/bob {theirs}\nexit 0\n"),
+    );
+    let out = order_from(&w, "m3", "bobby", &order);
+    assert!(out.contains("it is unknown whether") && out.contains(&format!("origin now holds {theirs}")), "{out}");
+    assert!(!out.contains("nothing was sent"), "{out}");
+    assert_eq!(origins_wip(&w), theirs, "the commit pushed in the race stays");
+    back();
+
+    script(&hook, &format!("#!/bin/sh\nmv '{origin}' '{origin}.away'\nexit 1\n"));
+    let out = order_from(&w, "m4", "bobby", &order);
+    assert!(out.contains("it is unknown whether") && out.contains("origin could not be read again"), "{out}");
+    assert!(!out.contains("nothing was sent"), "{out}");
+}
+
+/// An order the signing prompt would not show whole is neither printed nor carried out, and one
+/// padded with white space is no order.
+#[test]
+fn a_merge_form_order_the_prompt_would_not_show_whole_is_refused() {
+    let w = world();
+    let (old, _) = wip_behind_main(&w, "d.txt", "d\n");
+    let tip = main_merged_into(&w, &old);
+    let (_, order) = stand_merge_order(&w, &old, &tip);
+    let long = format!("wip/{}", "b".repeat(80));
+    git(&w.work, &["push", "-q", "origin", &format!("{old}:refs/heads/{long}")]);
+    let why = "characters and the Touch ID prompt shows at most 300 whole";
+
+    let t = w.targets.to_str().unwrap();
+    let o = cake(
+        &w,
+        &["signed-orders", "--stand-push", "--merge", "--targets", t, "--repo", "o/r", "--wip", &long, "--lease", &old, "--tip", &tip],
+    );
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(!o.status.success() && err.contains(why), "{err}");
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("cake stand-push"));
+
+    let out = order_from(&w, "m1", "bobby", &order.replace("wip/bob", &long));
+    assert!(out.contains("nothing was sent") && out.contains(why), "{out}");
+    assert_eq!(git(&w.origin, &["rev-parse", &format!("refs/heads/{long}")]), old);
+
+    for (id, gap) in [("m2", "  was "), ("m3", "\nwas "), ("m4", "\twas ")] {
+        let out = order_from(&w, id, "bobby", &order.replace(" was ", gap));
+        assert!(out.contains("not an order"), "{gap:?}: {out}");
+    }
+    assert_eq!(origins_wip(&w), old);
+}
+
+/// Each tip a check refuses gets no order line, and an order that names it all the same sends
+/// nothing, for the same reason.
+#[test]
+fn a_merge_stood_wip_that_fails_a_check_gets_no_order_and_is_not_pushed() {
+    let w = world();
+    let (old, main) = wip_behind_main(&w, "d.txt", "d\n");
+    let tip = main_merged_into(&w, &old);
+    let (_, order) = stand_merge_order(&w, &old, &tip);
+    let tree = format!("{tip}^{{tree}}");
+    let made = |args: &[&str]| {
+        let mut a = vec!["commit-tree"];
+        a.extend(args);
+        git(&w.work, &a)
+    };
+
+    // main merged into the wip's first commit: the second is lost
+    let lost = main_merged_into(&w, &format!("{old}^"));
+    let no_main = made(&[&tree, "-p", &old, "-m", "no main"]);
+    let on_top = made(&[&tree, "-p", &tip, "-m", "on top"]);
+    let backwards = made(&[&tree, "-p", &main, "-p", &old, "-m", "wip merged into main"]);
+    // someone else's commit on the wip, under the merge
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    std::fs::write(w.work.join("e.txt"), "e\n").unwrap();
+    git(&w.work, &["add", "e.txt"]);
+    git(&w.work, &["-c", "user.email=else@t", "commit", "-qm", "someone else's"]);
+    let theirs = git(&w.work, &["rev-parse", "HEAD"]);
+    let others = main_merged_into(&w, &theirs);
+    // the same merge with a signature in its header
+    let raw = git(&w.work, &["cat-file", "commit", &tip]);
+    let f = w.state.parent().unwrap().join("signed-merge");
+    std::fs::write(
+        &f,
+        format!(
+            "{}\n",
+            raw.replacen(
+                "\n\n",
+                "\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n\n",
+                1
+            )
+        ),
+    )
+    .unwrap();
+    let signed = git(&w.work, &["hash-object", "-t", "commit", "-w", f.to_str().unwrap()]);
+    let absent = "0123456789abcdef0123456789abcdef01234567".to_string();
+
+    let refused = |id: &str, bad: &str, why: &str| {
+        let o = list_stand_merge(&w, &old, bad);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && err.contains(why), "{why}: {err}");
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("cake stand-push"), "{why}");
+        let out = order_from(&w, id, "bobby", &order.replace(&tip, bad));
+        assert!(out.contains("nothing was sent") && out.contains(why), "{why}: {out}");
+        assert_eq!(origins_wip(&w), old, "{why}");
+    };
+    refused("m1", &lost, "does not descend from the old head");
+    refused("m2", &no_main, "the head origin has for main now");
+    refused("m3", &on_top, "has 1 parent(s)");
+    refused("m4", &backwards, "is not a merge of main's head");
+    refused("m5", &others, "is by <else@t>, who has no commit on the wip");
+    refused("m6", &signed, "is signed (a gpgsig header)");
+    refused("m7", &absent, "is not a commit in");
+
+    // a clone whose history is edited locally answers for no order at all
+    git(&w.work, &["replace", &no_main, &on_top]);
+    refused("m8", &tip, "has replace refs");
+}
+
+/// What the signed text says is checked again at the push: another number, a text cut short, main
+/// moved since, and the wip moved since each send nothing.
+#[test]
+fn a_merge_form_order_that_no_longer_says_what_is_there_sends_nothing() {
+    let w = world();
+    let (old, main) = wip_behind_main(&w, "d.txt", "d\n");
+    let tip = main_merged_into(&w, &old);
+    let (_, order) = stand_merge_order(&w, &old, &tip);
+
+    let out = order_from(&w, "m1", "bobby", &order.replace("beyond merge 0", "beyond merge 1"));
+    assert!(out.contains("nothing was sent: the signed order says"), "{out}");
+    let out = order_from(&w, "m2", "bobby", order.strip_suffix(" commits 1").unwrap());
+    assert!(out.contains("not an order"), "{out}");
+    // the first form does not take this tip either: it is not one commit with the old content
+    let out = order_from(&w, "m3", "bobby", &format!("cake stand-push o/r wip/bob {old} {tip}"));
+    assert!(out.contains("nothing was sent"), "{out}");
+    assert_eq!(origins_wip(&w), old);
+
+    let next = git(&w.work, &["commit-tree", &format!("{main}^{{tree}}"), "-p", &main, "-m", "main: again"]);
+    git(&w.work, &["push", "-q", "origin", &format!("{next}:refs/heads/main")]);
+    let out = order_from(&w, "m4", "bobby", &order);
+    assert!(out.contains(&format!("does not contain {next}, the head origin has for main now")), "{out}");
+    assert_eq!(origins_wip(&w), old);
+
+    git(&w.work, &["push", "-q", "--force", "origin", &format!("{main}:refs/heads/main")]);
+    let theirs = git(&w.work, &["commit-tree", &format!("{old}^{{tree}}"), "-p", &old, "-m", "wip: later"]);
+    git(&w.work, &["push", "-q", "origin", &format!("{theirs}:refs/heads/wip/bob")]);
+    let out = order_from(&w, "m5", "bobby", &order);
+    assert!(out.contains(&format!("origin holds {theirs} for wip/bob, not the old head {old}")), "{out}");
+    assert_eq!(origins_wip(&w), theirs, "the later commit stays");
+}
+
+/// A tip may hold what git's merge would not: a solved conflict is one file, and a merge that takes
+/// main's side of everything shows as a change of nothing. Both are named before the line is signed.
+#[test]
+fn a_merge_form_order_shows_solved_conflicts_and_undone_work() {
+    let w = world();
+    let (old, main) = wip_behind_main(&w, "a.txt", "a\nM\n");
+    // main and the wip both add a second line to a.txt; someone keeps both
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    std::fs::write(w.work.join("a.txt"), "a\nA\nM\n").unwrap();
+    git(&w.work, &["commit", "-qam", "both"]);
+    let both = git(&w.work, &["rev-parse", "HEAD^{tree}"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    let merge = |tree: &str| git(&w.work, &["commit-tree", tree, "-p", &old, "-p", &main, "-m", "Merge main"]);
+
+    let undone = merge(&format!("{main}^{{tree}}"));
+    let (said, order) = stand_merge_order(&w, &old, &undone);
+    assert!(
+        order.ends_with("was 5 files +16 -0 now 0 files +0 -0 undone 5 beyond merge 5 commits 1"),
+        "{order}"
+    );
+    for f in ["a.txt", "b.txt", "c.txt", ".qual", PLAN] {
+        assert!(said.lines().any(|l| l == format!("#   {f} (undone)")), "{f}: {said}");
+    }
+
+    // one file's work thrown away and as many lines written elsewhere: the sizes are the same
+    git(&w.work, &["checkout", "-q", "--detach", &old]);
+    std::fs::write(w.work.join("a.txt"), "a\nA\nM\n").unwrap();
+    std::fs::write(w.work.join("e.txt"), "e\n").unwrap();
+    git(&w.work, &["rm", "-q", "b.txt"]);
+    git(&w.work, &["add", "-A"]);
+    git(&w.work, &["commit", "-qm", "b.txt for e.txt"]);
+    let swapped = git(&w.work, &["rev-parse", "HEAD^{tree}"]);
+    git(&w.work, &["checkout", "-q", "wip"]);
+    let (said, order) = stand_merge_order(&w, &old, &merge(&swapped));
+    assert!(
+        order.ends_with("was 5 files +16 -0 now 5 files +16 -0 undone 1 beyond merge 3 commits 1"),
+        "{order}"
+    );
+    assert!(said.lines().any(|l| l == "#   b.txt (undone)"), "{said}");
+    assert!(said.lines().any(|l| l == "#   e.txt"), "{said}");
+
+    let solved = merge(&both);
+    let (said, order) = stand_merge_order(&w, &old, &solved);
+    assert!(
+        order.ends_with("was 5 files +16 -0 now 5 files +16 -0 undone 0 beyond merge 1 commits 1"),
+        "{order}"
+    );
+    assert!(said.lines().any(|l| l == "#   a.txt") && !said.contains("b.txt"), "{said}");
+    let out = order_from(&w, "m1", "bobby", &order);
+    assert_eq!(origins_wip(&w), solved, "{out}");
+}
+
 /// A target whose wip is the branch itself: `signed-orders --wip <commit>` lists the plan order at a
 /// cut origin's head is not, and Bobby's one signature pushes that commit to the branch (leased,
 /// origin's old commit kept) and then serves every slice.

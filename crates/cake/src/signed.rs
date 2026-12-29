@@ -50,6 +50,11 @@
 //! that every check in `carry_out_stand` holds (docs/signing.md, "Pushing a stood pull request
 //! branch in Empathic").
 //!
+//! A stand-push order moves a stood wip the same way, on `bobby`'s own signature alone. It has two
+//! forms: `cake stand-push <owner/repo> <wip branch> <lease> <tip>` for a wip flattened to one
+//! commit with the same content, and a longer text for a wip that main was merged into, which says
+//! what changed (`signed_stand_merge.rs`).
+//!
 //! A fourth order, `up-to-main <name>...`, starts the machine's deploy pipeline for those cakes
 //! and follows them on the same conversation until what runs is their stood wip (see
 //! `signed_up_to_main.rs`). It needs no signature (it only opens pull requests) and is gated by
@@ -190,6 +195,9 @@ fn default_senders() -> Vec<String> {
 #[path = "signed_each.rs"]
 mod each;
 
+#[path = "signed_stand_merge.rs"]
+pub mod stand_merge;
+
 /// One approval: what bobby signed. Either one slice, or every slice of one plan.
 #[derive(Debug, PartialEq)]
 pub enum Order {
@@ -229,6 +237,17 @@ pub enum Order {
         lease: String,
         tip: String,
     },
+    /// `cake stand-push <repo> <wip branch> <lease> <tip> merges <default> <its head> was ...`:
+    /// one leased fast-forward of a wip the default branch was merged into, from `lease` to `tip`.
+    /// The content changes, so the text says by how much (`shown`) and is refused when that is no
+    /// longer so. Bobby's own signature only (`STAND_SIGNER`), like a stand order.
+    StandPushMerge {
+        repo: String,
+        branch: String,
+        lease: String,
+        tip: String,
+        shown: stand_merge::Shown,
+    },
     /// `up-to-main <name>...`: start the deploy pipeline for these cakes and follow them on the
     /// conversation (`up_to_main`). Not a repository's order: no target is looked up, and the
     /// `senders` list gates it like a serve.
@@ -241,7 +260,8 @@ impl Order {
             Order::Slice { repo, .. }
             | Order::Plan { repo, .. }
             | Order::Stand { repo, .. }
-            | Order::StandPush { repo, .. } => repo,
+            | Order::StandPush { repo, .. }
+            | Order::StandPushMerge { repo, .. } => repo,
             Order::UpToMain { .. } => "",
         }
     }
@@ -250,15 +270,20 @@ impl Order {
     pub fn wip(&self) -> Option<&str> {
         match self {
             Order::Slice { wip, .. } | Order::Plan { wip, .. } => wip.as_deref(),
-            Order::Stand { .. } | Order::StandPush { .. } | Order::UpToMain { .. } => None,
+            Order::Stand { .. }
+            | Order::StandPush { .. }
+            | Order::StandPushMerge { .. }
+            | Order::UpToMain { .. } => None,
         }
     }
 
     /// An order that moves a branch by Bobby's own signature alone (`STAND_SIGNER`), and the
-    /// branch it moves: a stand or a stand-push.
+    /// branch it moves: a stand or a stand-push, in either form.
     pub fn bobbys_own(&self) -> Option<&str> {
         match self {
-            Order::Stand { branch, .. } | Order::StandPush { branch, .. } => Some(branch),
+            Order::Stand { branch, .. }
+            | Order::StandPush { branch, .. }
+            | Order::StandPushMerge { branch, .. } => Some(branch),
             _ => None,
         }
     }
@@ -271,7 +296,7 @@ impl Order {
 pub const STAND_SIGNER: &str = "bobby";
 
 /// What to send back for a text that is not an order.
-const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>`, `cake stand <owner/repo> <branch> <old commit> <new commit>`, `cake stand-push <owner/repo> <wip branch> <lease commit> <tip commit>` or `up-to-main <name>...`; nothing was sent";
+const NOT_AN_ORDER: &str = "not an order: send exactly `cake serve <owner/repo> <slice> [wip <commit>] plan <sha256>`, `cake serve <owner/repo> all <N> slices [wip <commit>] plan <sha256>`, `cake stand <owner/repo> <branch> <old commit> <new commit>`, `cake stand-push <owner/repo> <wip branch> <lease commit> <tip commit>` (for a wip main was merged into, the longer line `cake signed-orders --stand-push --merge` prints) or `up-to-main <name>...`; nothing was sent";
 
 /// 40 lowercase hex digits: a full sha1 commit id, as a stand order names it.
 fn is_commit40(s: &str) -> bool {
@@ -362,6 +387,10 @@ pub fn parse(text: &str) -> Option<Order> {
                 lease: lease.to_string(),
                 tip: tip.to_string(),
             });
+    }
+    // more words than those six: the merge form, byte for byte, or no order
+    if let ["cake", "stand-push", ..] = w.as_slice() {
+        return stand_merge::parse(text);
     }
     let (head, wip) = match w.as_slice() {
         [head @ .., "wip", c, "plan", _] if is_commit40(c) => (head, Some(c.to_string())),
@@ -1969,7 +1998,9 @@ fn serve_order(
                     ..
                 } => carry_out_plan(cake, t, repo, *slices, plan_sha256, from)
                     .unwrap_or_else(|e| vec![format!("{repo}: nothing was sent: {e:#}")]),
-                Order::Stand { repo, branch, .. } | Order::StandPush { repo, branch, .. } => vec![format!(
+                Order::Stand { repo, branch, .. }
+                | Order::StandPush { repo, branch, .. }
+                | Order::StandPushMerge { repo, branch, .. } => vec![format!(
                     "{repo} {branch}: nothing was sent: a stand order is carried out only on {STAND_SIGNER}'s own signature"
                 )],
                 Order::UpToMain { .. } => unreachable!("answered above"),
@@ -2073,6 +2104,23 @@ pub fn serve_once(
                     )],
                     Some(t) => vec![
                         carry_out_stand_push(t, targets.hub.as_deref(), &repo, &branch, &lease, &tip).unwrap_or_else(|e| {
+                            format!("{repo} {branch}: nothing was sent: {e:#}")
+                        }),
+                    ],
+                },
+                Some(Order::StandPushMerge {
+                    repo,
+                    branch,
+                    lease,
+                    tip,
+                    shown,
+                }) => match targets.targets.iter().find(|t| t.repo.eq_ignore_ascii_case(&repo)) {
+                    None => vec![format!("{repo}: not a cake-serve target; nothing was sent")],
+                    Some(_) if from != STAND_SIGNER => vec![format!(
+                        "{repo} {branch}: nothing was sent: only {STAND_SIGNER}'s own signature orders a stand"
+                    )],
+                    Some(t) => vec![
+                        stand_merge::carry_out(t, &repo, &branch, &lease, &tip, &shown).unwrap_or_else(|e| {
                             format!("{repo} {branch}: nothing was sent: {e:#}")
                         }),
                     ],
