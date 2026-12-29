@@ -3737,6 +3737,7 @@ fn main() -> Result<()> {
                 from: args.iter().any(|a| a == "--from").then(|| arg(&args, "--from", "")),
                 resolve: args.iter().any(|a| a == "--resolve").then(|| arg(&args, "--resolve", "")),
                 restack: args.iter().any(|a| a == "--restack"),
+                set_aside: None,
                 now: ts,
             };
             // a pull request's branch is stood by a merge, so its signed commits stay as they are
