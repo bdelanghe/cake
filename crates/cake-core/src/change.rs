@@ -53,7 +53,7 @@ pub struct Changed {
 
 /// Whether `path` is a quality record or the selector registry: the claim, not the change.
 fn is_record(path: &str) -> bool {
-    path == names::FILE || path == ".qual" || path.ends_with("/.qual")
+    path == names::FILE || crate::qual::is_records(path)
 }
 
 /// The changed lines of `units`, records left out.

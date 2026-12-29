@@ -128,6 +128,29 @@ fn a_slice_commit_message_is_its_intent_records_summary_and_detail() {
     );
 }
 
+/// A record kept beside the one file it is about (`a.rs.qual`) is read as one in `.qual` is.
+#[test]
+fn a_slice_commit_message_is_read_from_a_files_own_records_too() {
+    let d = repo();
+    let p = d.path();
+    std::fs::write(
+        p.join("a.rs.qual"),
+        r#"{"metabox":"1","type":"annotation","subject":"a.rs","issuer":"seat:t","created_at":"2026-12-02T00:00:00Z","id":"i1","body":{"kind":"intent","summary":"feat(a): a","detail":"because a.","tags":["slice:01-a","change:feat"]}}"#.to_string() + "\n",
+    )
+    .unwrap();
+    out(p, &["add", "-A"]);
+    out(p, &["commit", "-q", "--amend", "--no-edit"]);
+    let b = baked(p, &PLAN.replace("take = ['a.rs']", "take = ['a.rs', 'a.rs.qual']"));
+    assert_eq!(
+        out(p, &["log", "-1", "--format=%B", &b[0].commit]),
+        "feat(a): a\n\nbecause a.\n\nCake-Slice: 01-a"
+    );
+    // the record is the claim, not the change that is held against it
+    let units = cake_core::tree::units(p, &b[0].parent, &b[0].commit).unwrap();
+    let changed = cake_core::change::changed(&units);
+    assert!(!changed.is_empty() && changed.iter().all(|c| c.path == "a.rs"), "{changed:?}");
+}
+
 #[test]
 fn baking_again_is_the_same_commits_and_a_branch_moves_only_when_its_slice_or_one_below_changed() {
     let d = repo();

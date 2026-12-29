@@ -215,10 +215,15 @@ pub fn read(repo: &Path, tree: &str) -> Result<Vec<Record>> {
     Ok(out)
 }
 
+/// Whether `path` is a records file: a directory's `.qual`, or one file's own `<file>.qual`.
+pub(crate) fn is_records(path: &str) -> bool {
+    path.ends_with(".qual")
+}
+
 fn qual_files(repo: &Path, tree: &str) -> Result<Vec<String>> {
     Ok(git(repo, &["ls-tree", "-r", "--name-only", tree], &[], None)?
         .lines()
-        .filter(|n| *n == ".qual" || n.ends_with("/.qual"))
+        .filter(|n| is_records(n))
         .map(str::to_string)
         .collect())
 }
