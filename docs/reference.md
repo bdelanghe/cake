@@ -219,7 +219,7 @@ Every verb but `unpin`, `signed-serve`, `passkeys`, `serve ui`, `pr-words` and `
 
 ## Where a PR's title and body come from
 
-One account (`derived_wants` in `crates/cake/src/main.rs`): `serve pr` **derives** a PR's title, body and labels from the slice's intent and claim records (`cake_core::qual::render`), and `bake` derives the slice commit's message from the same intent record. Records are read from a directory's `.qual` and from a file's own `<file>.qual`. The plan carries no PR text: a plan with `title`, `body`, `prose`, `outcome` or `draft` on a slice is refused when it is loaded (`Cut::load`; `ice`, `ice --check`, `serve pr`, `signed-serve`), naming each slice and key. A slice whose files carry no intent record is held, named, and never sent; no commit message or plan text stands in. See derived-prs.md.
+One account (`derived_wants` in `crates/cake/src/main.rs`): `serve pr` **derives** a PR's title, body and labels from the slice's intent and claim records (`cake_core::qual::render`), and `bake` derives the slice commit's message from the same intent record. These records are read from a directory's `.qual` and from a file's own `<file>.qual`; typed words are read from `.qual` alone. A `<file>.qual` whose changed lines are all annotations is left out of `Touches` and of the change a claim is proven against, as `.qual` is; any other is change. The plan carries no PR text: a plan with `title`, `body`, `prose`, `outcome` or `draft` on a slice is refused when it is loaded (`Cut::load`; `ice`, `ice --check`, `serve pr`, `signed-serve`), naming each slice and key. A slice whose files carry no intent record is held, named, and never sent; no commit message or plan text stands in. See derived-prs.md.
 
 ## Chains
 

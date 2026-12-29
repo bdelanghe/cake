@@ -6,12 +6,14 @@
 //!
 //! The derivation tracks its inputs in [`Fields::inputs`] and its pinned records in [`Fields::pins`].
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use anyhow::Result;
 use serde::Serialize;
 
-use crate::derive::{Facts, Place};
+use crate::derive::{Facts, FileStat, Place};
+use crate::diff::{Unit, lines};
 use crate::tree::git;
 
 /// Bump when the rendering changes, so every body renders anew.
@@ -215,15 +217,45 @@ pub fn read(repo: &Path, tree: &str) -> Result<Vec<Record>> {
     Ok(out)
 }
 
-/// Whether `path` is a records file: a directory's `.qual`, or one file's own `<file>.qual`.
-pub(crate) fn is_records(path: &str) -> bool {
+/// Whether records are read from `path`: a directory's `.qual`, or one file's own `<file>.qual`.
+pub(crate) fn may_hold_records(path: &str) -> bool {
     path.ends_with(".qual")
 }
 
+/// Whether `line` is an annotation [`parse`] reads, open or not.
+fn is_annotation(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| {
+        str_of(&v, "type") == "annotation"
+            && !str_of(&v, "id").is_empty()
+            && v.get("body").is_some_and(|b| !str_of(b, "kind").is_empty())
+    })
+}
+
+/// The `<file>.qual` files `units` change in annotations alone. The name proves nothing (it may be
+/// a data file), so one that is new under this name by a rename, is changed whole (a binary, a
+/// mode), or has any other changed line is not among them.
+pub(crate) fn record_files(units: &[Unit]) -> HashSet<String> {
+    let (mut held, mut other) = (HashSet::new(), HashSet::new());
+    for u in units {
+        if !may_hold_records(&u.path) || u.path.rsplit('/').next() == Some(".qual") {
+            continue;
+        }
+        let ls = lines(u);
+        let records = !ls.is_empty()
+            && ls.iter().all(|l| is_annotation(&l.text))
+            && crate::tree::TextFile::of(u).old == u.path;
+        let set = if records { &mut held } else { &mut other };
+        set.insert(u.path.clone());
+    }
+    held.retain(|p| !other.contains(p));
+    held
+}
+
 fn qual_files(repo: &Path, tree: &str) -> Result<Vec<String>> {
-    Ok(git(repo, &["ls-tree", "-r", "--name-only", tree], &[], None)?
-        .lines()
-        .filter(|n| is_records(n))
+    // -z: git quotes a name with a special byte otherwise
+    Ok(git(repo, &["ls-tree", "-r", "-z", "--name-only", tree], &[], None)?
+        .split('\0')
+        .filter(|n| may_hold_records(n))
         .map(str::to_string)
         .collect())
 }
@@ -526,7 +558,7 @@ fn body(
     slice: &str,
     first: &Record,
     intents: &[&Record],
-    files: &[String],
+    files: &[FileStat],
     place: &Place,
 ) -> String {
     let slug = first
@@ -541,7 +573,8 @@ fn body(
 
     let paths: Vec<&str> = files
         .iter()
-        .map(String::as_str)
+        .filter(|f| !f.records)
+        .map(|f| f.path.as_str())
         .filter(|path| *path != crate::names::FILE && path.rsplit('/').next() != Some(".qual"))
         .collect();
     let scope = match paths.as_slice() {
@@ -631,7 +664,7 @@ pub fn render(
     let used: Vec<&Record> = intents.iter().chain(claims.iter()).copied().collect();
     Some(Fields {
         title: first.summary.clone(),
-        body: body(slice, first, &intents, &files, place),
+        body: body(slice, first, &intents, &f.files, place),
         labels,
         inputs,
         pins: pins(&used),
@@ -666,7 +699,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::derive::{FileStat, Test};
+    use crate::derive::Test;
 
     fn line(id: &str, subject: &str, kind: &str, summary: &str, extra: &str) -> String {
         format!(
@@ -685,6 +718,8 @@ mod tests {
                     path: p.to_string(),
                     added: Some(1),
                     deleted: Some(0),
+                    // `b.qual` stands for a data file, `z.rs.qual` for one file's records
+                    records: *p == "z.rs.qual",
                 })
                 .collect(),
             tests: vec![Test {
@@ -892,6 +927,7 @@ mod tests {
             &none(),
             &facts(&[
                 "z.rs",
+                "z.rs.qual",
                 "nested/.qual",
                 "a.rs",
                 ".qualifier-names.json",
