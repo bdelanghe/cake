@@ -18,7 +18,8 @@
 //!    (`Origins::own_stand`), it is set aside: it stays on a `backup/wip-*` branch, and the stand
 //!    is made from origin's wip as it is now. A person's commit, on top of a stand or amended from
 //!    one, is not proven and stops the stand; so does an origin wip that was overwritten since,
-//!    as the unpushed stand may be the only one that holds what it had;
+//!    as the unpushed stand may be the only one that holds what it had. A recorded stand is kept as
+//!    it is while neither origin's wip nor the stand has moved (`Origins::unmoved`);
 //! 3. else the stand of `cake stand --onto origin/<trunk> --flatten --apply` (cake-core
 //!    `stand.rs`): the same proof, the same tree check (the result's tree is the three-way merge
 //!    of the wip and the stand), the same `backup/wip-*` branches for the old tips;
@@ -605,6 +606,13 @@ impl Origins<'_> {
         self.recorded(commit).filter(|from| !self.is_ancestor(from, self.tip))
     }
 
+    /// Whether `commit` is a stand cake recorded for this wip and nothing has moved since: origin's
+    /// wip is still the very commit in the record, and the stand is still below `commit`. Making
+    /// it again would only give the same stand another id.
+    fn unmoved(&self, commit: &str) -> bool {
+        self.recorded(commit).as_deref() == Some(self.tip) && self.is_ancestor(self.stand_tip, commit)
+    }
+
     fn is_ancestor(&self, a: &str, b: &str) -> bool {
         git(self.clone, &["merge-base", "--is-ancestor", a, b]).is_ok()
     }
@@ -752,17 +760,21 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         }
     }
     // local commits origin never had are not this verb's to publish; a stand cake made in earlier
-    // runs of what origin's wip still holds is made again from origin's wip
+    // runs of what origin's wip still holds is made again from origin's wip, or kept as it is
+    // while nothing has moved (one that carries the wip's own plan is two commits, which the
+    // flatten alone would fold again on every run)
     let origins = Origins {
         clone: c,
         wip,
         stand_tip: &stand_tip,
         tip: &origin_tip,
     };
-    let mut aside = None;
+    let (mut kept, mut aside) = (None, None);
     if let Some(local) = commit_of(c, &format!("refs/heads/{wip}")) {
         let extra = unpushed(c, &origin_tip, &stand_tip, &local)?;
-        if !extra.is_empty() && origins.own_stand(&local, CHAIN) {
+        if origins.unmoved(&local) {
+            kept = Some(local);
+        } else if !extra.is_empty() && origins.own_stand(&local, CHAIN) {
             aside = Some(local);
         } else if !extra.is_empty() {
             let overwritten = origins.overwritten(&local).map(|from| {
@@ -800,11 +812,21 @@ fn attempt(w: &Wip, o: &Opts, out: &mut Outcome) -> Result<()> {
         now: o.now,
     };
     let mut rep = cake_core::stand::report(&opts)?;
-    if aside.is_some() && rep.local_tip != aside {
+    let proven = kept.as_ref().or(aside.as_ref());
+    if proven.is_some() && rep.local_tip.as_ref() != proven {
         bail!(
             "the local {wip} moved while it was being read: it is {} now, not the earlier stand that was proven cake's own, so it is left as it is",
             rep.local_tip.as_deref().unwrap_or("gone")
         );
+    }
+    if proven.is_some() && rep.remote_tip.as_ref() != Some(&origin_tip) {
+        bail!(
+            "origin's {wip} moved while it was being read: it is {} now, not {origin_tip}, which the local {wip} was proven against, so the local one is left as it is",
+            rep.remote_tip.as_deref().unwrap_or("gone")
+        );
+    }
+    if kept.is_some() {
+        rep.rebase.noop = true;
     }
     let set_aside = aside.map(|l| {
         format!(

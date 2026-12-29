@@ -373,7 +373,9 @@ fn origin_adds_to_the_wip(x: &Target) {
 }
 
 fn main_moves_on(x: &Target) {
-    commit(&x.seed, "e.txt", "e\n", "main: e");
+    // another text each time, so main can move more than once
+    let was = git(&x.seed, &["rev-parse", "main"]);
+    commit(&x.seed, "e.txt", &was, "main: e");
     git(&x.seed, &["push", "-q", "origin", "main"]);
 }
 
@@ -456,6 +458,65 @@ fn an_unpushed_stand_of_a_stand_is_set_aside_and_made_again() {
     let (ok, v) = w.json(&["--apply"]);
     assert!(ok, "{v}");
     assert_eq!(x.work_state(), work, "again: nothing more to stand");
+}
+
+/// One pass more, with nothing moved: the same tip, no new backup, still waiting.
+fn stays(w: &W, x: &Target) {
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(x.work_state(), work, "{v}");
+}
+
+#[test]
+fn an_unpushed_stand_of_a_stand_is_kept_while_nothing_moves() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    stood_twice(&w, x);
+    stays(&w, x);
+}
+
+/// A wip that keeps its iced plan in its own tree is stood as two commits, the flatten and the
+/// plan: that stand is kept too, the first one and one made of it.
+#[test]
+fn an_unpushed_stand_with_a_plan_in_its_tree_is_kept_while_nothing_moves() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (plan, lock) = ("cake/live/pr.toml", "cake/live/cake.lock");
+    std::fs::create_dir_all(x.work.join("cake/live")).unwrap();
+    commit(&x.work, plan, &format!("{PLAN}never=['cake/live/**']\n"), "wip: the plan");
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&x.work)
+        .args(["ice", "--repo", ".", "--wip", "HEAD", "--now", "1795953600"])
+        .args(["--plan", plan, "--lock", lock])
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    git(&x.work, &["add", lock]);
+    git(&x.work, &["commit", "-q", "-m", "wip: the lock"]);
+    git(&x.work, &["push", "-q", "origin", "wip/bob"]);
+    // the wip's own plan is the only one
+    std::fs::remove_file(x.dir.join("plan.toml")).unwrap();
+
+    let two_commits = |tip: &str| {
+        let main = git(&x.seed, &["rev-parse", "main"]);
+        assert_eq!(git(&x.work, &["rev-parse", &format!("{tip}~2")]), main);
+    };
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let one = x.local_wip();
+    two_commits(&one);
+    stays(&w, x);
+
+    main_moves_on(x);
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let two = x.local_wip();
+    two_commits(&two);
+    assert_eq!(git(&x.work, &["rev-parse", &format!("refs/cake/flat/{two}")]), one);
+    stays(&w, x);
 }
 
 #[test]
@@ -694,6 +755,8 @@ fn a_commit_made_on_a_stand_while_it_is_set_aside_is_kept() {
     let w = world(&[("empathic/r", Main::Clean)]);
     let x = &w.targets[0];
     stood_twice(&w, x);
+    // it is set aside only once something has moved
+    main_moves_on(x);
     a_commit_made_during_the_pass_is_kept(&w, x);
 }
 
