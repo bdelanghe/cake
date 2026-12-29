@@ -1,6 +1,7 @@
 //! `cake.lock`: what `cake ice` pins. A cake is iced when its plan resolves (every hunk in exactly
 //! one slice or the fridge), the slices then the fridge rebuild wip's tree, and the lock on disk matches.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use anyhow::Result;
@@ -271,7 +272,8 @@ pub fn dependencies(
     })
 }
 
-/// Two slices that do not stand on each other, and the files GitHub's merge of them conflicts on.
+/// Two slices that do not stand on each other, and the files GitHub's merge of them conflicts on
+/// (none when git calls it a conflict and names no file).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Clash {
     pub slices: [String; 2],
@@ -281,17 +283,21 @@ pub struct Clash {
 impl std::fmt::Display for Clash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [a, b] = &self.slices;
+        let files = match self.files.as_slice() {
+            [] => "files git does not name".to_string(),
+            fs => fs.join(", "),
+        };
         write!(
             f,
-            "warning: slices {a} and {b} do not stand on each other and GitHub cannot merge both: they conflict in {}. Once one lands, the other's pull request conflicts (GitHub ignores merge drivers such as merge=union in .gitattributes). Stand one on the other, or keep their lines apart",
-            self.files.join(", ")
+            "warning: slices {a} and {b} do not stand on each other and GitHub cannot merge both: they conflict in {files}. Once one lands, the other's pull request conflicts (GitHub ignores merge drivers such as merge=union in .gitattributes). Stand one on the other, or keep their lines apart"
         )
     }
 }
 
 /// Every [`Clash`] of an iced cut, merged as GitHub merges ([`crate::stand::github_merge`]). Each
 /// slice is one commit on the slice it stands on, so what two slices share below them is no
-/// conflict. Two slices of which one stands on the other are not compared. Writes objects only.
+/// conflict. Two slices of which one stands on the other are not compared, and a file that already
+/// conflicts one slice lower is named there alone. Writes objects only.
 pub fn github_conflicts(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result<Vec<Clash>> {
     let chains: Vec<Vec<usize>> = (0..cut.slices.len()).map(|i| cut.chain_of(i)).collect();
     // a slice stands only on earlier ones
@@ -312,7 +318,8 @@ pub fn github_conflicts(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result
         ("GIT_COMMITTER_DATE", "@0 +0000"),
     ];
     let mut commits: Vec<String> = vec![];
-    for (i, parent) in cut.parents().into_iter().enumerate() {
+    let parents = cut.parents();
+    for (i, parent) in parents.iter().copied().enumerate() {
         let owners: Vec<&str> = chains[i].iter().map(|&j| cut.slices[j].id.as_str()).collect();
         let tree = tree::tree_of_owners(repo, base, &us, &owned, &owners)?;
         let on = match parent {
@@ -323,12 +330,31 @@ pub fn github_conflicts(repo: &Path, base: &str, wip: &str, cut: &Cut) -> Result
         commits.push(tree::git(repo, &args, &who, None)?.trim().to_string());
     }
     let mut out = vec![];
+    // every conflict found, inherited ones too; a slice's parent comes before it, so the pairs one
+    // slice lower are in it by the time they are asked for
+    let mut found: HashMap<(usize, usize), Vec<String>> = HashMap::new();
     for (i, j) in apart {
-        let (_, files) = crate::stand::github_merge(repo, &commits[i], &commits[j])?;
-        if !files.is_empty() {
+        let (_, all, clean) = crate::stand::github_merge_clean(repo, &commits[i], &commits[j])?;
+        if clean {
+            continue;
+        }
+        let lower: Vec<&Vec<String>> = [parents[i].map(|p| (p, j)), parents[j].map(|p| (i, p))]
+            .into_iter()
+            .flatten()
+            .filter_map(|(a, b)| found.get(&(a.min(b), a.max(b))))
+            .collect();
+        let files: Vec<String> =
+            all.iter().filter(|f| !lower.iter().any(|l| l.contains(*f))).cloned().collect();
+        let inherited = if all.is_empty() {
+            lower.iter().any(|l| l.is_empty())
+        } else {
+            files.is_empty()
+        };
+        if !inherited {
             let slices = [i, j].map(|k| cut.slices[k].id.clone());
             out.push(Clash { slices, files });
         }
+        found.insert((i, j), all);
     }
     Ok(out)
 }

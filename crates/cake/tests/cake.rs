@@ -687,6 +687,49 @@ fn ice_names_two_slices_that_conflict_on_github() {
         assert!(v.is_null(), "c on {c}: {v}");
         assert!(!err.contains("warning"), "c on {c}: {err}");
     }
+    // c on b touches another file: the conflict is b's, named once
+    let (v, err) = ice("main", "b");
+    assert_eq!(v, serde_json::json!([{"slices": ["a", "b"], "files": [".qual"]}]));
+    assert_eq!(err.matches("do not stand on each other").count(), 1, "{err}");
+    // a check that cannot run says so, and is not a clean one
+    std::fs::create_dir_all(p.join(".git/info")).unwrap();
+    std::fs::write(p.join(".git/info/attributes"), "*.x merge=union\n").unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok && v["github_conflicts"].is_null(), "{v}");
+    assert!(v["github_conflicts_unchecked"].as_str().unwrap().contains("info/attributes"), "{v}");
+}
+
+/// Git can call a merge a conflict and name no file: one slice splits a directory in two, another
+/// adds a file to it. That is no clean merge.
+#[test]
+fn ice_names_two_slices_that_conflict_in_no_file_git_names() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "user.email", "me@x"]);
+    git(p, &["config", "user.name", "me"]);
+    git(p, &["config", "commit.gpgsign", "false"]);
+    for dir in ["d", "x", "y"] {
+        std::fs::create_dir(p.join(dir)).unwrap();
+    }
+    for n in 1..5 {
+        std::fs::write(p.join(format!("d/{n}")), format!("file {n}\nline\nmore {n}\nlast {n}\n")).unwrap();
+    }
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "base"]);
+    git(p, &["checkout", "-qb", "wip"]);
+    git(p, &["mv", "d/1", "d/2", "x/"]);
+    git(p, &["mv", "d/3", "d/4", "y/"]);
+    std::fs::create_dir_all(p.join("d")).unwrap();
+    std::fs::write(p.join("d/new"), "new\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-qm", "wip"]);
+    let plan = "[[slice]]\nid='a'\nbase='main'\ntake=['x/1','x/2','y/3','y/4']\n\
+                [[slice]]\nid='b'\nbase='main'\ntake=['d/new']\n[fridge]\ntake=[]\n";
+    std::fs::write(p.join("plan.toml"), plan).unwrap();
+    let (ok, v) = cake_json(p, &["ice"]);
+    assert!(ok, "{v}");
+    assert_eq!(v["github_conflicts"], serde_json::json!([{"slices": ["a", "b"], "files": []}]));
 }
 
 /// When the wip moves past its plan, `crumbs --propose` says which draft slices would claim the new
