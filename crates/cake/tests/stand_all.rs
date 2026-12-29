@@ -356,6 +356,267 @@ fn a_local_commit_origin_never_had_is_left_for_its_owner() {
     assert_eq!(w.calls(), "", "GitHub was not asked anything");
 }
 
+/// Origin's wip is overwritten by a commit that does not hold the old one (b.txt's change is gone).
+fn origin_overwrites_the_wip(x: &Target) {
+    git(&x.seed, &["checkout", "-q", "-B", "wip/bob", "main~1"]);
+    commit(&x.seed, "a.txt", "a\nwip a again\n", "wip: a again");
+    git(&x.seed, &["push", "-q", "origin", "+wip/bob"]);
+    git(&x.seed, &["checkout", "-q", "main"]);
+}
+
+/// Origin's wip moves forward: one commit more, on top of what it was.
+fn origin_adds_to_the_wip(x: &Target) {
+    git(&x.seed, &["checkout", "-q", "wip/bob"]);
+    commit(&x.seed, "a.txt", "a\nwip a\nmore\n", "wip: more");
+    git(&x.seed, &["push", "-q", "origin", "wip/bob"]);
+    git(&x.seed, &["checkout", "-q", "main"]);
+}
+
+fn main_moves_on(x: &Target) {
+    // another text each time, so main can move more than once
+    let was = git(&x.seed, &["rev-parse", "main"]);
+    commit(&x.seed, "e.txt", &was, "main: e");
+    git(&x.seed, &["push", "-q", "origin", "main"]);
+}
+
+/// Two passes stand an Empathic wip, main moving between them and nothing pushed: the wip is a
+/// stand made of a stand, so its recorded source is a commit origin never had.
+fn stood_twice(w: &W, x: &Target) -> String {
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let one = x.local_wip();
+    main_moves_on(x);
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let two = x.local_wip();
+    assert_ne!(one, two);
+    assert_eq!(git(&x.work, &["rev-parse", &format!("refs/cake/flat/{two}")]), one);
+    two
+}
+
+/// `cake stand --flatten --apply` in the clone, as a person runs it: it leaves the flatten's
+/// recorded source and no record of `cake stand --all`'s.
+fn flatten_by_hand(x: &Target) -> String {
+    git(&x.work, &["fetch", "-q", "origin"]);
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&x.work)
+        .args(["stand", "--flatten", "--apply", "--repo", ".", "--now", "1795953600"])
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    x.local_wip()
+}
+
+/// The wip is now one commit on main holding origin's present wip, and a backup keeps `stood`.
+fn stood_again_from_origin(x: &Target, stood: &str, v: &Value) {
+    let (now, main) = (x.local_wip(), git(&x.seed, &["rev-parse", "main"]));
+    assert_ne!(now, stood, "{v}");
+    assert_eq!(git(&x.work, &["rev-parse", &format!("{now}^")]), main);
+    assert_eq!(git(&x.work, &["show", &format!("{now}:a.txt")]), "a\nwip a\nmore");
+    assert_eq!(git(&x.work, &["show", &format!("{now}:b.txt")]), "b\nwip b");
+    let kept = git(&x.work, &["branch", "--list", "backup/wip-*", "--points-at", stood]);
+    assert!(!kept.is_empty(), "the earlier stand is kept: {v}");
+    assert!(v[0]["reason"].as_str().unwrap().contains("set aside"), "{v}");
+}
+
+/// The wip was left as it is, and nothing was sent.
+fn left(w: &W, x: &Target, case: &str) -> String {
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(!ok, "{case}: {v}");
+    assert_eq!(v[0]["state"], "left-untouched", "{case}: {v}");
+    let why = v[0]["reason"].as_str().unwrap().to_string();
+    assert!(why.contains("lacks"), "{case}: {v}");
+    assert_eq!(x.origin_refs(), origin, "{case}");
+    assert_eq!(x.work_state(), work, "{case}");
+    why
+}
+
+#[test]
+fn an_unpushed_stand_of_a_stand_is_set_aside_and_made_again() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let first = x.origin_wip();
+    let stood = stood_twice(&w, x);
+    let record = format!("refs/cake/stood-from/{stood}/wip/bob");
+    assert_eq!(git(&x.work, &["rev-parse", &record]), first, "recorded");
+    origin_adds_to_the_wip(x);
+    let (origin, work) = (x.origin_refs(), x.work_state());
+    let (ok, v) = w.json(&[]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "would-stand", "{v}");
+    assert_eq!(x.work_state(), work, "a dry run moves nothing");
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert!(v[0]["reason"].as_str().unwrap().contains("signature"), "{v}");
+    stood_again_from_origin(x, &stood, &v);
+    assert_eq!(x.origin_refs(), origin, "nothing was pushed");
+    assert_eq!(w.calls(), "", "no push was prepared");
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(x.work_state(), work, "again: nothing more to stand");
+}
+
+/// One pass more, with nothing moved: the same tip, no new backup, still waiting.
+fn stays(w: &W, x: &Target) {
+    let work = x.work_state();
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(x.work_state(), work, "{v}");
+}
+
+#[test]
+fn an_unpushed_stand_of_a_stand_is_kept_while_nothing_moves() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    stood_twice(&w, x);
+    stays(&w, x);
+}
+
+/// A wip that keeps its iced plan in its own tree is stood as two commits, the flatten and the
+/// plan: that stand is kept too, the first one and one made of it.
+#[test]
+fn an_unpushed_stand_with_a_plan_in_its_tree_is_kept_while_nothing_moves() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (plan, lock) = ("cake/live/pr.toml", "cake/live/cake.lock");
+    std::fs::create_dir_all(x.work.join("cake/live")).unwrap();
+    commit(&x.work, plan, &format!("{PLAN}never=['cake/live/**']\n"), "wip: the plan");
+    let o = Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&x.work)
+        .args(["ice", "--repo", ".", "--wip", "HEAD", "--now", "1795953600"])
+        .args(["--plan", plan, "--lock", lock])
+        .envs(ENV)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", text(&o));
+    git(&x.work, &["add", lock]);
+    git(&x.work, &["commit", "-q", "-m", "wip: the lock"]);
+    git(&x.work, &["push", "-q", "origin", "wip/bob"]);
+    // the wip's own plan is the only one
+    std::fs::remove_file(x.dir.join("plan.toml")).unwrap();
+
+    let two_commits = |tip: &str| {
+        let main = git(&x.seed, &["rev-parse", "main"]);
+        assert_eq!(git(&x.work, &["rev-parse", &format!("{tip}~2")]), main);
+    };
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let one = x.local_wip();
+    two_commits(&one);
+    stays(&w, x);
+
+    main_moves_on(x);
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    let two = x.local_wip();
+    two_commits(&two);
+    assert_eq!(git(&x.work, &["rev-parse", &format!("refs/cake/flat/{two}")]), one);
+    stays(&w, x);
+}
+
+#[test]
+fn a_stand_with_no_record_is_proven_by_making_it_again() {
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    flatten_by_hand(x);
+    main_moves_on(x);
+    let stood = flatten_by_hand(x);
+    assert_eq!(git(&x.work, &["for-each-ref", "refs/cake/stood-from/"]), "");
+    origin_adds_to_the_wip(x);
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    assert_eq!(v[0]["state"], "stood-and-pushed", "{v}");
+    stood_again_from_origin(x, &stood, &v);
+    assert_eq!(x.origin_wip(), x.local_wip());
+}
+
+/// Origin's wip was overwritten: the unpushed stand may be all that still stands what it held, so
+/// it stays, with or without cake's record, and the reason says what happened when cake knows.
+#[test]
+fn a_stand_of_an_overwritten_origin_wip_is_left_for_its_owner() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let (ok, v) = w.json(&["--apply"]);
+    assert!(ok, "{v}");
+    origin_overwrites_the_wip(x);
+    let why = left(&w, x, "recorded");
+    assert!(why.contains("overwritten"), "{why}");
+    let line = text(&w.cake(&["--apply"]));
+    assert!(line.contains("left untouched") && line.contains("overwritten"), "{line}");
+
+    let w = world(&[("o/r", Main::Clean)]);
+    let x = &w.targets[0];
+    flatten_by_hand(x);
+    origin_overwrites_the_wip(x);
+    left(&w, x, "no record");
+}
+
+/// The record is of a commit and the wip it was made for: another wip someone points at that
+/// commit is their choice, and a record that names no wip proves nothing.
+#[test]
+fn a_record_for_another_wip_or_for_none_proves_nothing() {
+    let w = world(&[("empathic/r", Main::Clean)]);
+    let x = &w.targets[0];
+    let first = x.origin_wip();
+    let stood = stood_twice(&w, x);
+    // origin's wip/b descends from what the stand was made of, so only the wip's name differs
+    git(&x.seed, &["checkout", "-q", "-b", "wip/b", &first]);
+    commit(&x.seed, "a.txt", "a\nwip a\nb's\n", "wip/b");
+    git(&x.seed, &["push", "-q", "origin", "wip/b"]);
+    git(&x.work, &["branch", "wip/b", &stood]);
+    let targets = w.t.path().join("targets.toml");
+    let bob = std::fs::read_to_string(&targets).unwrap();
+    std::fs::write(&targets, bob.replace("'wip/bob'", "'wip/b'")).unwrap();
+    left(&w, x, "another wip");
+    assert_eq!(git(&x.work, &["rev-parse", "refs/heads/wip/b"]), stood);
+
+    std::fs::write(&targets, bob).unwrap();
+    let record = format!("refs/cake/stood-from/{stood}");
+    git(&x.work, &["update-ref", "-d", &format!("{record}/wip/bob")]);
+    git(&x.work, &["update-ref", &record, &first]);
+    left(&w, x, "no wip named");
+}
+
+/// What looks like cake's stand and is not only that is a person's, and stops the stand.
+#[test]
+fn a_persons_work_on_or_in_a_stand_is_never_set_aside() {
+    let amend = |x: &Target| {
+        std::fs::write(x.work.join("b.txt"), "b\nmine\n").unwrap();
+        git(&x.work, &["commit", "-q", "-a", "--amend", "--no-edit"]);
+    };
+    for case in ["on top", "amended", "decided", "carried"] {
+        let w = world(&[("o/r", Main::Clean)]);
+        let x = &w.targets[0];
+        if case == "carried" {
+            commit(&x.work, "c.txt", "mine\n", "not pushed");
+        }
+        let one = flatten_by_hand(x);
+        main_moves_on(x);
+        flatten_by_hand(x);
+        match case {
+            "on top" => {
+                commit(&x.work, "c.txt", "mine\n", "not pushed");
+            }
+            // cake's message and author, another commit
+            "amended" => amend(x),
+            // a resolved flatten: cake recorded its source, and the tree holds a person's choice
+            "decided" => {
+                amend(x);
+                let r = format!("refs/cake/flat/{}", x.local_wip());
+                git(&x.work, &["update-ref", &r, &one]);
+            }
+            _ => {}
+        }
+        origin_adds_to_the_wip(x);
+        left(&w, x, case);
+    }
+}
+
 /// The re-ice fails (a lock file `cake sync` cannot read): the stand is undone, the wip and its
 /// checkout are back where they were, the plan files are as they were, the backups stay, and
 /// nothing is pushed.
@@ -485,7 +746,21 @@ fn a_commit_on_top_of_the_stand_is_kept_and_the_stand_reported_failed() {
 #[test]
 fn a_commit_made_on_the_wip_during_the_stand_is_kept() {
     let w = world(&[("o/r", Main::Clean)]);
+    a_commit_made_during_the_pass_is_kept(&w, &w.targets[0]);
+}
+
+/// The same while an earlier stand is set aside: what was proven cake's own is the old tip only.
+#[test]
+fn a_commit_made_on_a_stand_while_it_is_set_aside_is_kept() {
+    let w = world(&[("empathic/r", Main::Clean)]);
     let x = &w.targets[0];
+    stood_twice(&w, x);
+    // it is set aside only once something has moved
+    main_moves_on(x);
+    a_commit_made_during_the_pass_is_kept(&w, x);
+}
+
+fn a_commit_made_during_the_pass_is_kept(w: &W, x: &Target) {
     let (origin, old) = (x.origin_refs(), x.local_wip());
     // the other hand's commit, on top of the wip, made now and moved in later
     let tree = git(&x.work, &["rev-parse", &format!("{old}^{{tree}}")]);

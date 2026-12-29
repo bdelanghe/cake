@@ -50,6 +50,8 @@ pub struct Opts {
     pub resolve: Option<String>,
     /// `--restack` (with `--resolve`): the stand moved under a side ref that holds decisions; recompute the merge on it and carry the decisions whose blobs did not change
     pub restack: bool,
+    /// a local wip tip a flatten does not carry: the caller has proven it is an earlier stand cake made, so the result is made from the remote wip. Any other local tip is carried as always. `--apply` still keeps it on a backup and moves the wip only from it
+    pub set_aside: Option<String>,
     /// unix seconds (names the backup branch)
     pub now: u64,
 }
@@ -847,6 +849,13 @@ fn merge_tree_sides(repo: &Path, source: &str, stand: &str) -> Result<(String, V
 fn flat_merge(repo: &Path, ours: &str, theirs: &str) -> Result<(String, Vec<Side>, Vec<String>)> {
     let (tree, sides) = merge_tree_sides(repo, ours, theirs)?;
     quals::settle(repo, tree, sides)
+}
+
+/// The tree a flatten makes of `ours` and `theirs`, or `None` when they conflict. A commit cake
+/// made of the two with nobody's decision in it has exactly this tree. Writes objects only.
+pub fn clean_tree(repo: &Path, ours: &str, theirs: &str) -> Result<Option<String>> {
+    let (tree, sides, _) = flat_merge(repo, ours, theirs)?;
+    Ok(sides.is_empty().then_some(tree))
 }
 
 fn is_binary_blob(repo: &Path, oid: &str) -> bool {
@@ -1873,13 +1882,17 @@ pub fn report(o: &Opts) -> Result<Report> {
         _ => false,
     };
     let mut resolve_problems = vec![];
+    // an earlier stand the caller set aside is not a source
+    let carried = local
+        .as_deref()
+        .filter(|l| o.set_aside.as_deref() != Some(*l));
     let mut rebase = if flat {
         let mut p = flatten_plan(
             o,
             &wip,
             &stand,
             &stand_tip,
-            local.as_deref(),
+            carried,
             remote.as_deref(),
             None,
         )?;
@@ -1906,7 +1919,7 @@ pub fn report(o: &Opts) -> Result<Report> {
                             &wip,
                             &stand,
                             &stand_tip,
-                            local.as_deref(),
+                            carried,
                             remote.as_deref(),
                             Some(&m),
                         )?;
