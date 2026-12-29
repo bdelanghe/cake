@@ -29,6 +29,7 @@ use serde::Serialize;
 /// `cake stand --merge`: stand a pull request's branch by merging the stand into it, so its
 /// commits (and their signatures) are kept as they are.
 pub mod merge;
+mod quals;
 pub mod replan;
 
 pub struct Opts {
@@ -156,6 +157,9 @@ pub struct Flat {
     pub stage: u8,
     /// the side ref a conflicted result is written to (one per wip)
     pub side: String,
+    /// `.qual` files both sides appended to, settled by keeping every record of both
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_both: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -838,6 +842,13 @@ fn merge_tree_sides(repo: &Path, source: &str, stand: &str) -> Result<(String, V
     Ok((tree, sides))
 }
 
+/// The merge a flatten is made of, checked against and compared with: git's, with the `.qual` files
+/// both sides only appended to settled ([`quals`]). Also those files' paths.
+fn flat_merge(repo: &Path, ours: &str, theirs: &str) -> Result<(String, Vec<Side>, Vec<String>)> {
+    let (tree, sides) = merge_tree_sides(repo, ours, theirs)?;
+    quals::settle(repo, tree, sides)
+}
+
 fn is_binary_blob(repo: &Path, oid: &str) -> bool {
     run_env(repo, &["cat-file", "blob", oid], &[], None)
         .map(|o| o.raw.iter().take(8000).any(|b| *b == 0))
@@ -1318,6 +1329,7 @@ fn flatten_plan(
         let ps: Vec<&str> = p.first()?.split(' ').skip(1).collect();
         (ps == [l, r]).then_some(m)
     };
+    let mut kept_both: Vec<String> = vec![];
     let (label, src_tip, merged_wips): (&str, String, Option<(String, String)>) = match (
         local, remote,
     ) {
@@ -1330,7 +1342,8 @@ fn flatten_plan(
         (Some(l), Some(r)) if carried_by(repo, stand_tip, l, r) => ("local", l.into(), None),
         (Some(l), Some(r)) if carried_by(repo, stand_tip, r, l) => ("remote", r.into(), None),
         (Some(l), Some(r)) => {
-            let (t, mut sides) = merge_tree_sides(repo, l, r)?;
+            let (t, mut sides, kept) = flat_merge(repo, l, r)?;
+            kept_both = kept;
             if sides.is_empty() {
                 let msg = format!(
                     "merge of the local and remote {wip} wips\n\nCake-Stand-Local: {l}\nCake-Stand-Remote: {r}\n"
@@ -1382,6 +1395,7 @@ fn flatten_plan(
                         merged_wips: Some((l.to_string(), r.to_string())),
                         stage: 1,
                         side: side_name(wip),
+                        kept_both,
                     }),
                 });
             }
@@ -1390,8 +1404,11 @@ fn flatten_plan(
         (None, Some(r)) => ("remote", r.into(), None),
         (None, None) => bail!("no wip"),
     };
-    let (mt, mut sides) = merge_tree_sides(repo, &src_tip, stand_tip)?;
+    let (mt, mut sides, kept) = flat_merge(repo, &src_tip, stand_tip)?;
     sides.sort_by(|a, b| a.path.cmp(&b.path));
+    kept_both.extend(kept);
+    kept_both.sort();
+    kept_both.dedup();
     let folded = count(repo, &[&src_tip, "--not", stand_tip])?;
     let subjects: Vec<String> = lines(&git(
         repo,
@@ -1430,6 +1447,7 @@ fn flatten_plan(
             merged_wips,
             stage: 2,
             side: side_name(wip),
+            kept_both,
         }),
     };
     // already flattened: the local wip is the stand plus at most one commit with this very tree
@@ -2594,6 +2612,13 @@ impl Report {
             }
             if !r.github_conflicts.is_empty() {
                 let _ = writeln!(s, "  {}", github_why(&r.github_conflicts));
+            }
+            if let Some(f) = r.flatten.as_ref().filter(|f| !f.kept_both.is_empty()) {
+                let _ = writeln!(
+                    s,
+                    "  records: both sides appended to {}; every record of both is kept",
+                    f.kept_both.join(", ")
+                );
             }
             for c in &r.conflicts {
                 let _ = writeln!(
