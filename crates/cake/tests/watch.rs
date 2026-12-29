@@ -246,7 +246,7 @@ fn skipped_stands_keep_the_last_real_record_until_the_third_in_a_row() {
     assert_eq!(watch(&w, &t)[0]["state"], "served");
     move_main(&w, "a.txt", "a\nM\n");
     let v = watch(&w, &t);
-    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    assert_eq!(v[0]["stand"]["state"], "left-to-retouch", "{v}");
     let conflict = record(&w);
     assert!(conflict["reason"].as_str().unwrap().contains("conflict"), "{conflict}");
     let lock = w.work.join(".git/cake-stand.lock");
@@ -345,7 +345,7 @@ fn a_stand_that_conflicts_leaves_the_wip_and_the_pass_goes_on() {
     // main changes the line the wip changed
     move_main(&w, "a.txt", "a\nM\n");
     let v = watch(&w, &t);
-    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    assert_eq!(v[0]["stand"]["state"], "left-to-retouch", "{v}");
     let why = v[0]["stand"]["reason"].as_str().unwrap();
     assert!(why.contains("conflict") && why.contains("a.txt"), "{why}");
     // the pass still ran its serving steps: the wip did not move, so there is nothing new to send
@@ -366,12 +366,16 @@ fn a_stand_that_conflicts_leaves_the_wip_and_the_pass_goes_on() {
         "no side ref is written"
     );
     let r = record(&w);
-    assert_eq!(r["state"], "left-untouched");
+    assert_eq!(r["state"], "left-to-retouch");
     assert!(r["reason"].as_str().unwrap().contains("a.txt"), "{r}");
-    // the next pass says the same, in the same one record
+    assert_eq!(r["conflicts"], serde_json::json!(["a.txt"]), "{r}");
+    let kept = git(&w.work, &["rev-parse", "refs/cake/retouch/wip/x"]);
+    assert_eq!(r["retouch_commit"], kept.as_str(), "{r}");
+    // the next pass says the same, in the same one record, on the same kept commit
     let v = watch(&w, &t);
-    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
-    assert_eq!(record(&w)["state"], "left-untouched");
+    assert_eq!(v[0]["stand"]["state"], "left-to-retouch", "{v}");
+    assert_eq!(record(&w)["state"], "left-to-retouch");
+    assert_eq!(git(&w.work, &["rev-parse", "refs/cake/retouch/wip/x"]), kept);
 }
 
 /// Empathic: watch never serves it, but an entry with `stand = true` is stood and re-iced in its

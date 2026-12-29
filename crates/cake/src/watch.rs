@@ -84,6 +84,10 @@ pub struct Wip {
     /// `cake watch --no-gate`: this pass runs no gate and no checks (it says so in each outcome)
     #[serde(skip)]
     pub no_gate: bool,
+    /// the GitHub account declared for the repository (`account.rs`); a conflicted stand names
+    /// it as who resolves the conflict
+    #[serde(default)]
+    pub gh_user: Option<String>,
 }
 
 fn on() -> bool {
