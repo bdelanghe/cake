@@ -848,7 +848,7 @@ fn merge_tree_sides(repo: &Path, source: &str, stand: &str) -> Result<(String, V
 /// both sides only appended to settled ([`quals`]). Also those files' paths.
 fn flat_merge(repo: &Path, ours: &str, theirs: &str) -> Result<(String, Vec<Side>, Vec<String>)> {
     let (tree, sides) = merge_tree_sides(repo, ours, theirs)?;
-    quals::settle(repo, tree, sides)
+    quals::settle(repo, tree, sides, ours, theirs)
 }
 
 /// The tree a flatten makes of `ours` and `theirs`, or `None` when they conflict. A commit cake
