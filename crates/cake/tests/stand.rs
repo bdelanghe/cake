@@ -1077,6 +1077,39 @@ fn records_both_sides_appended_are_all_kept_by_a_flatten() {
     assert_eq!(j["rebase"]["noop"], true);
 }
 
+/// Under `merge=union` git keeps both sides' lines, so a record that landed and is still on the wip
+/// came out twice. It is there once, where the stand has it, and nothing else is dropped: not a
+/// record that differs by one space, not a line that is no record, not what one side wrote twice.
+#[test]
+fn a_landed_record_the_union_merge_doubled_is_there_once() {
+    let line = |n: &str| format!("{{\"n\":{n}}}\n");
+    let (landed, near) = (line("5"), line(" 5"));
+    for file in [".qual", "sub/x.rs.qual"] {
+        let w = world();
+        git(&w.seed, &["checkout", "-q", "main"]);
+        commit(&w.seed, ".gitattributes", "*.qual merge=union\n", "union for qual");
+        let twice = line("8").repeat(2);
+        let wip = format!("{R1}{}{twice}{near}note\n{landed}{}", line("2"), line("6"));
+        let main = format!("{R1}{}note\n{landed}{}", line("3"), line("4"));
+        both_write(&w, file, R1, &wip, &main);
+        let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+        assert!(ok, "{j}");
+        let got = std::fs::read_to_string(w.work.join(file)).unwrap();
+        let n = |l: &str| got.lines().filter(|x| *x == l.trim_end()).count();
+        assert_eq!(n(&landed), 1, "{got}");
+        assert_eq!(n("note"), 2, "not a record, so it is git's merge: {got}");
+        assert_eq!(n(&line("8")), 2, "the wip's own: {got}");
+        for l in [R1, &line("2"), &line("3"), &line("4"), &line("6"), &near] {
+            assert_eq!(n(l), 1, "{l}: {got}");
+        }
+        assert!(got.ends_with(&format!("{landed}{}", line("4"))), "the stand's copy stays: {got}");
+        assert_eq!(j["rebase"]["flatten"]["kept_both"][0], file);
+        let (ok, j) = json(&w.work, &["--flatten", "--apply"]);
+        assert!(ok, "{j}");
+        assert_eq!(j["rebase"]["noop"], true);
+    }
+}
+
 #[test]
 fn a_records_conflict_that_is_not_only_appends_stays_a_conflict() {
     let two = format!("{R1}{{\"n\":2}}\n");
