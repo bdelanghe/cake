@@ -26,6 +26,9 @@ pub struct FileStat {
     /// `None` for a binary file
     pub added: Option<u64>,
     pub deleted: Option<u64>,
+    /// a `<file>.qual` changed in annotations alone: the claim, not the change
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub records: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -60,7 +63,7 @@ fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
         &[],
         None,
     )?;
-    Ok(out
+    let mut files: Vec<FileStat> = out
         .lines()
         .filter_map(|l| {
             let mut it = l.splitn(3, '\t');
@@ -69,9 +72,19 @@ fn numstat(repo: &Path, from: &str, to: &str) -> Result<Vec<FileStat>> {
                 path: p.to_string(),
                 added: a.parse().ok(),
                 deleted: d.parse().ok(),
+                records: false,
             })
         })
-        .collect())
+        .collect();
+    // git quotes a name with a special byte here; the units have it plain
+    let name = |f: &FileStat| crate::diff::name(&f.path);
+    if files.iter().any(|f| crate::qual::may_hold_records(&name(f))) {
+        let records = crate::qual::record_files(&crate::tree::units(repo, from, to)?);
+        for f in &mut files {
+            f.records = records.contains(&name(f));
+        }
+    }
+    Ok(files)
 }
 
 /// The Rust test functions on added lines of `from..to`.

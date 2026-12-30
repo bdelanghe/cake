@@ -631,6 +631,7 @@ fn body(
             path: "src/lib.rs".into(),
             added: Some(2),
             deleted: Some(1),
+            records: false,
         }],
         tests: vec![],
     };

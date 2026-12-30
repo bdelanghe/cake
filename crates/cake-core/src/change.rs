@@ -10,8 +10,9 @@
 //! subject: the registry name the intent is about, with the names under it (`pay` holds
 //! `pay.refund`), or, when the registry has no such name, the file the subject names.
 //!
-//! The slice's own quality records and selectors (`.qual` files and `.qualifier-names.json`) are
-//! the claim, not the change, and are left out, as the PR body leaves them out of `Touches`.
+//! The slice's own quality records and selectors (`.qual`, `.qualifier-names.json`, and a
+//! `<file>.qual` whose changed lines are all annotations) are the claim, not the change, and are
+//! left out, as the PR body leaves them out of `Touches`.
 //!
 //! Only `docs` and `test` claims are proven here, statically. Every other type is proven by test
 //! runs (base tests on head code, head tests on base code, a benchmark), which are not built yet.
@@ -51,17 +52,19 @@ pub struct Changed {
     pub n: usize,
 }
 
-/// Whether `path` is a quality record or the selector registry: the claim, not the change.
+/// Whether `path` is a directory's quality records or the selector registry: the claim, not the
+/// change.
 fn is_record(path: &str) -> bool {
     path == names::FILE || path == ".qual" || path.ends_with("/.qual")
 }
 
 /// The changed lines of `units`, records left out.
 pub fn changed(units: &[Unit]) -> Vec<Changed> {
+    let records = crate::qual::record_files(units);
     let mut out = vec![];
     for u in units {
         let old = crate::tree::TextFile::of(u).old;
-        if is_record(&u.path) && is_record(&old) {
+        if records.contains(&u.path) || (is_record(&u.path) && is_record(&old)) {
             continue;
         }
         let ls = lines(u);
