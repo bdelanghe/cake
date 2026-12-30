@@ -897,6 +897,12 @@ fn github_merge_conflicts(repo: &Path, a: &str, b: &str) -> Result<Vec<String>> 
 /// GitHub's merge of `a` and `b` (see `github_merge_conflicts`): the tree git writes, which
 /// holds conflict markers in the conflicted files, and those files.
 pub fn github_merge(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>)> {
+    github_merge_clean(repo, a, b).map(|(tree, files, _)| (tree, files))
+}
+
+/// [`github_merge`], and whether git calls the merge clean: it can refuse one and name no file (a
+/// directory that one side split in two).
+pub(crate) fn github_merge_clean(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String>, bool)> {
     if info_attributes_set_merge(repo)? {
         bail!(
             "$GIT_DIR/info/attributes sets a merge attribute, which git reads whatever the attribute source, so GitHub's view of the merge cannot be checked here: move it to .gitattributes"
@@ -944,7 +950,7 @@ pub fn github_merge(repo: &Path, a: &str, b: &str) -> Result<(String, Vec<String
             }
         }
     }
-    Ok((tree, files))
+    Ok((tree, files, o.ok))
 }
 
 /// [`merge_tree_sides`] with only the conflicted paths.

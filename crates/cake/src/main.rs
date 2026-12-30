@@ -1375,6 +1375,18 @@ fn main() -> Result<()> {
                 lock::stamp(&mut stamped, prev_lock().as_ref(), ts);
                 std::fs::write(&lock_path, stamped.to_toml())?;
             }
+            // slices that cannot both land as they are: a warning, since either may land first
+            let mut unchecked = None;
+            let clashes = lock::github_conflicts(&repo, &base, &wip, &cut).unwrap_or_else(|e| {
+                eprintln!("warning: not checked whether the slices conflict on GitHub: {e:#}");
+                unchecked = Some(format!("{e:#}"));
+                vec![]
+            });
+            if !as_json {
+                for c in &clashes {
+                    eprintln!("{c}");
+                }
+            }
             if as_json {
                 let mut v = json!({
                     "iced": true,
@@ -1391,6 +1403,12 @@ fn main() -> Result<()> {
                 }
                 if let Some(p) = &pressure {
                     v["pressure"] = json!(p.rows);
+                }
+                if !clashes.is_empty() {
+                    v["github_conflicts"] = json!(clashes);
+                }
+                if let Some(why) = &unchecked {
+                    v["github_conflicts_unchecked"] = json!(why);
                 }
                 show(v);
             } else {
