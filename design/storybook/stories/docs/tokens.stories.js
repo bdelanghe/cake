@@ -4,7 +4,7 @@
 // tokens.css does not also carry. tokens-lib.ts (unlike gen-tokens.ts) touches no `node:fs`, so
 // it bundles for the browser; tokens.json is imported directly (Vite's built-in JSON loader).
 import tokensJson from "../../../tokens.json";
-import { colorIn, contrastPairs, contrastRatio, flatten } from "../../../tokens-lib.ts";
+import { COLOR_GROUPS, colorIn, contrastPairs, contrastRatio, flatten } from "../../../tokens-lib.ts";
 
 function esc(s) {
   return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -69,10 +69,12 @@ export const All = {
       " radius, border width, shadow and font family. <code>design/gen-tokens.ts</code> renders it to" +
       " <code>design/tokens.css</code>, which <code>crates/cake/src/ui.rs</code> includes verbatim —" +
       " this table and the running UI read the same file.</p>" +
-      table(
-        `Colour tokens: dark value differs from light only for ${colors.filter((c) => c.dark !== c.light).map((c) => c.name).join(", ")}.`,
-        colors,
-      ) +
+      "<p>Colour comes in two tiers. The palette holds the only literal colours and is never written to" +
+      " tokens.css; each group below gives a palette colour a meaning, in the light theme and the dark," +
+      " and its value is shown here as the paint it names.</p>" +
+      COLOR_GROUPS.map((group) =>
+        table(`${group}: ${tokensJson.color[group].$description}`, colors.filter((c) => c.group === group)),
+      ).join("") +
       contrastTable() +
       table("Dimension, shadow and font-family tokens (the same in both themes).", other) +
       "</div>"
