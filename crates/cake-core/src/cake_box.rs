@@ -10,6 +10,11 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{check, tree, trunk};
 
 const BOX: &str = "work-goal1-claxbot-pay";
+/// The named boxes declared in bdelanghe/infra's planar/ module (infra#166), besides the cake-box:
+/// `shared-build`, the shared Nix builder (home evals, cake's Nix builds), and `fc-seat-warm`, the
+/// box a warm seat checkpoint is made on. Neither holds a token; GitHub only reaches them through
+/// cake on the Mac. These names must match that module.
+const DECLARED: [&str; 2] = ["shared-build", "fc-seat-warm"];
 /// The Planar pool whose members (named `<POOL>-xxxx`) are the only other boxes `--box` may name.
 /// Its one declaration in the mesh is the planar/ module of bdelanghe/infra; this name must match it.
 const POOL: &str = "seats";
@@ -91,11 +96,13 @@ fn checked_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
-/// The cake-box itself or one member of pool [`POOL`]: a closed set, so `--box` reaches no other box.
+/// The cake-box itself, a [`DECLARED`] box or one member of pool [`POOL`]: a
+/// closed set, so `--box` reaches no other box.
 fn checked_box(name: &str) -> Result<&str> {
     let name = checked_name(name)?;
     ensure!(
         name == BOX
+            || DECLARED.contains(&name)
             || name
                 .strip_prefix(POOL)
                 .and_then(|rest| rest.strip_prefix('-'))
@@ -105,7 +112,8 @@ fn checked_box(name: &str) -> Result<&str> {
                             .bytes()
                             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
                 }),
-        "--box {name:?} is neither {BOX} nor a member of pool {POOL} ({POOL}-xxxx)"
+        "--box {name:?} is not {BOX}, one of {} or a member of pool {POOL} ({POOL}-xxxx)",
+        DECLARED.join(", ")
     );
     Ok(name)
 }
@@ -467,6 +475,28 @@ mod tests {
         assert!(status.ends_with("line 44"));
         run_job(path, "failed", |_| bail!("setup failed"))?;
         assert_eq!(job_status(path, "failed")?, "failed: exit 1\nsetup failed");
+        Ok(())
+    }
+
+    #[test]
+    fn box_may_name_the_declared_boxes_and_nothing_like_them() -> Result<()> {
+        for declared in DECLARED {
+            let run = plan(&["--box", declared, "run", "c-1", "--", "clax-check"])?;
+            assert_eq!(run.argv()[2], format!("{declared}@planar-jump"));
+            let status = plan(&["--box", declared, "status", "c-1"])?;
+            assert_eq!(status.argv()[2], format!("{declared}@planar-jump"));
+        }
+        for dest in [
+            "shared-build2",
+            "shared-builder",
+            "shared",
+            "shared-build-a1b2",
+            "fc-seat",
+            "fc-seat-warm2",
+        ] {
+            let err = plan(&["--box", dest, "status", "c-1"]).unwrap_err();
+            assert!(err.to_string().contains("shared-build"), "{dest}: {err}");
+        }
         Ok(())
     }
 }
