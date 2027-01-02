@@ -249,6 +249,9 @@ fn skipped_stands_keep_the_last_real_record_until_the_third_in_a_row() {
     assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
     let conflict = record(&w);
     assert!(conflict["reason"].as_str().unwrap().contains("conflict"), "{conflict}");
+    // a conflict on a main that has not moved since is not stood again (stand_base::unmoved), so
+    // main moves once more: each pass below would stand, and finds the clone's lock held
+    move_main(&w, "c.txt", "c\n");
     let lock = w.work.join(".git/cake-stand.lock");
     let holder = std::fs::OpenOptions::new()
         .read(true)
@@ -1101,4 +1104,158 @@ fn an_opted_in_empathic_wip_is_neither_pushed_nor_watched() {
     assert!(v[0]["detail"].as_str().unwrap().contains("never watched"), "{v}");
     assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), was);
     assert!(calls(&w).is_empty(), "{}", calls(&w));
+}
+
+/// `cake` in the world's clone, with the world's stand-in gh.
+fn cake_in(w: &World, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_cake"))
+        .current_dir(&w.work)
+        .env("XDG_STATE_HOME", NO_STATE)
+        .env("CAKE_GH", &w.gh)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+/// The stand events `cake watch` wrote, oldest first.
+fn events(w: &World) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(w.root.join("state/stand-events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The plan in a file outside the tree, for `--plan`.
+fn plan_file(w: &World) -> String {
+    let p = w.root.join("plan.toml");
+    std::fs::write(&p, PLAN).unwrap();
+    p.to_string_lossy().to_string()
+}
+
+/// Stand is required: a cake stood on origin's main bakes; once main moves on origin, `bake`
+/// refuses it, names origin's new tip and the fix (`cake stand`), and writes no slice branch.
+#[test]
+fn bake_refuses_a_cake_not_stood_on_the_moved_upstream_base() {
+    let w = world();
+    let plan = plan_file(&w);
+    let o = cake_in(&w, &["bake", "--plan", &plan, "--wip", "wip/x"]);
+    assert!(o.status.success(), "a stood cake bakes: {}", String::from_utf8_lossy(&o.stderr));
+    let tip = move_main(&w, "d.txt", "d\n");
+    let o = cake_in(&w, &["bake", "--apply", "--plan", &plan, "--wip", "wip/x"]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("not stood on the current upstream base"), "{err}");
+    assert!(err.contains(&tip), "names origin's tip: {err}");
+    assert!(err.contains("cake stand --wip wip/x --onto origin/main"), "names the fix: {err}");
+    assert!(err.contains("nothing was baked"), "{err}");
+    assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/stack"]), "", "no slice branch");
+}
+
+/// The same at `serve pr`: refused before GitHub is read or sent anything.
+#[test]
+fn serve_pr_refuses_a_cake_not_stood_on_the_moved_upstream_base() {
+    let w = world();
+    let plan = plan_file(&w);
+    let tip = move_main(&w, "d.txt", "d\n");
+    let o = cake_in(
+        &w,
+        &["serve", "pr", "--github-repo", "o/r", "--github", "gh", "--plan", &plan, "--wip", "wip/x"],
+    );
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("not stood on the current upstream base"), "{err}");
+    assert!(err.contains(&tip) && err.contains("nothing was sent"), "{err}");
+    assert_eq!(calls(&w), "", "no GitHub call was made");
+}
+
+/// The watcher: main moves once on origin; the next pass re-stands the wip on it, records the new
+/// base and says so in one event. Passes after it see the same base and stand nothing again: no
+/// second stand, no second event, origin's wip and the clone's backups stay as they are.
+#[test]
+fn one_upstream_move_is_stood_once_and_said_once() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    assert!(events(&w).is_empty(), "nothing moved, nothing said");
+    let main = move_main(&w, "d.txt", "d\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-and-pushed", "{v}");
+    assert_eq!(v[0]["stand"]["base"], main.as_str(), "{v}");
+    assert_eq!(record(&w)["base"], main.as_str());
+    let e = events(&w);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["type"], "cake.stand.stood", "{e:?}");
+    assert_eq!(e[0]["subject"], "o/r#wip/x", "{e:?}");
+    assert_eq!(e[0]["data"]["base"], main.as_str(), "{e:?}");
+    let stood = git(&w.origin, &["rev-parse", "wip/x"]);
+    let backups = git(&w.work, &["for-each-ref", "refs/heads/backup"]);
+    for _ in 0..2 {
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["state"], "not-behind", "{v}");
+        assert_eq!(v[0]["stand"]["base"], main.as_str(), "{v}");
+    }
+    assert_eq!(events(&w).len(), 1, "one move, one event");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), stood);
+    assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/backup"]), backups, "no second stand");
+}
+
+/// A move that conflicts: the pass stops, moves nothing in the clone or on origin, and says so in
+/// one event naming the file and the slice of the cake that changes it. The next pass, on the same
+/// base, does not try again and says nothing more.
+#[test]
+fn a_conflicting_move_stops_and_is_said_once_with_its_slice_and_file() {
+    let w = world();
+    let t = standing(&w, "o/r", "stand = true\n");
+    assert_eq!(watch(&w, &t)[0]["state"], "served");
+    let (origin_wip, local_wip) = (
+        git(&w.origin, &["rev-parse", "wip/x"]),
+        git(&w.work, &["rev-parse", "wip/x"]),
+    );
+    let main = move_main(&w, "a.txt", "a\nM\n");
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    let want = serde_json::json!([{"file": "a.txt", "slices": ["one"]}]);
+    assert_eq!(v[0]["stand"]["conflicts"], want, "{v}");
+    let e = events(&w);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["type"], "cake.stand.conflict", "{e:?}");
+    assert_eq!(e[0]["data"]["base"], main.as_str(), "{e:?}");
+    assert_eq!(e[0]["data"]["conflicts"], want, "{e:?}");
+    for _ in 0..2 {
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["state"], "left-untouched", "{v}");
+    }
+    assert_eq!(events(&w).len(), 1, "told once");
+    assert_eq!(git(&w.origin, &["rev-parse", "wip/x"]), origin_wip);
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), local_wip);
+    assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/backup"]), "", "no stand was made");
+}
+
+/// Empathic: the watcher stands the wip in its clone and its push waits for the signed order. The
+/// next pass, on the same main and the same origin wip, does not stand it again and says nothing
+/// more: one move, one stand, one event, and origin is never written.
+#[test]
+fn an_empathic_stand_waiting_for_the_signature_is_not_stood_again() {
+    let w = world();
+    let t = standing(&w, "empathic/r", "stand = true\n");
+    let main = move_main(&w, "d.txt", "d\n");
+    let before = heads(&w);
+    let v = watch(&w, &t);
+    assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    assert_eq!(v[0]["stand"]["base"], main.as_str(), "{v}");
+    let e = events(&w);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(e[0]["type"], "cake.stand.stood", "{e:?}");
+    let stood = git(&w.work, &["rev-parse", "wip/x"]);
+    let backups = git(&w.work, &["for-each-ref", "refs/heads/backup"]);
+    for _ in 0..2 {
+        let v = watch(&w, &t);
+        assert_eq!(v[0]["stand"]["state"], "stood-push-waits-signature", "{v}");
+    }
+    assert_eq!(events(&w).len(), 1, "told once");
+    assert_eq!(git(&w.work, &["rev-parse", "wip/x"]), stood);
+    assert_eq!(git(&w.work, &["for-each-ref", "refs/heads/backup"]), backups, "no second stand");
+    assert_eq!(heads(&w), before, "origin is never written");
 }
