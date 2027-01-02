@@ -1,0 +1,103 @@
+# The frame of `cake ci` (ci.rs): which concern a check belongs to, and which failures a rerun of
+# the same commit could change. Data, not code: compiled into cake and read once.
+#
+# Matching is a lowercase substring match on the check's name (the check run's name, or the
+# status context), and for `flaky` also on its excerpt. The first `[[concern]]` whose `patterns`
+# match wins, so the order below is the match order (narrow concerns first, the catch-all words
+# of build last). A failing check no pattern matches goes to `fallback_fail`; anything else
+# unmatched goes to the `other` row. Nothing unmatched is hidden.
+#
+# Classification is from the name and excerpt only. Reading report formats (SARIF, JUnit,
+# OpenLineage) is a follow-up.
+
+# The grid's rows, top to bottom; `other` last.
+rows = ["build", "style", "security", "contracts", "tests", "data", "delivery", "infrastructure", "other"]
+
+# Where a failing check that no pattern matches goes.
+fallback_fail = "build"
+
+# A failure in a dynamic concern whose name or excerpt says one of these is taken as not caused by
+# the code: a rerun of the same commit could pass. Static concerns ignore these.
+flaky = [
+  "timeout",
+  "timed out",
+  "runner",
+  "network",
+  "rate limit",
+  "rate-limit",
+  "ratelimit",
+  "secondary rate",
+  "5xx",
+  "500 internal server error",
+  "502",
+  "503",
+  "504",
+  "bad gateway",
+  "service unavailable",
+  "lost communication",
+  "connection reset",
+  "econnreset",
+  "etimedout",
+  "could not resolve host",
+  "temporary failure in name resolution",
+  "no space left on device",
+  "the operation was canceled",
+  "flaky",
+]
+
+[[concern]]
+name = "infrastructure"
+label = "Infrastructure"
+band = "dynamic"
+patterns = ["runner", "network", "registry", "creds", "credential", "quota", "rate limit", "rate-limit", "self-hosted", "barnburner"]
+
+[[concern]]
+name = "security"
+label = "Security"
+band = "static"
+patterns = ["sast", "codeql", "semgrep", "secret", "gitleaks", "trufflehog", "audit", "license", "licence", "cargo deny", "cargo-deny", "osv", "dependency-review", "dependency review", "trivy", "grype", "snyk", "tfsec", "checkov", "tflint", "hadolint", "kics", "iac", "scorecard", "vuln", "security"]
+# Audits that resolve dependencies at run time (unpinned): a rerun of the same commit can change
+# the result, so their failures are reruns, not fixes. Only the name can say so here.
+rerun_patterns = ["npm audit", "yarn audit", "pnpm audit", "pip-audit", "osv", "dependency-review", "dependency review", "snyk"]
+
+[[concern]]
+name = "contracts"
+label = "Contracts"
+band = "static"
+patterns = ["schema", "openapi", "api-diff", "api diff", "api compat", "breaking", "migration", "migrate", "contract", "semver", "graphql-inspector", "buf "]
+
+[[concern]]
+name = "style"
+label = "Style"
+band = "static"
+patterns = ["fmt", "format", "lint", "clippy", "eslint", "ruff", "prettier", "biome", "black", "taplo", "typos", "shellcheck", "statix", "deadnix", "markdownlint", "style"]
+
+[[concern]]
+name = "data"
+label = "Data"
+band = "dynamic"
+patterns = ["data quality", "data-quality", "freshness", "drift", "dbt", "great_expectations", "great expectations", "lineage"]
+
+[[concern]]
+name = "delivery"
+label = "Delivery"
+band = "dynamic"
+patterns = ["publish", "deploy", "release", "smoke", "pages", "docker push", "upload", "cachix", "attic"]
+
+[[concern]]
+name = "tests"
+label = "Tests"
+band = "dynamic"
+patterns = ["test", "spec", "e2e", "integration", "coverage", "nextest", "pytest", "jest", "vitest", "playwright", "cypress"]
+
+[[concern]]
+name = "build"
+label = "Build"
+band = "static"
+patterns = ["build", "compile", "typecheck", "type-check", "tsc", "bundle", "flake", "nix", "closure", "cargo check", "check"]
+
+[[concern]]
+name = "other"
+label = "Other"
+band = "dynamic"
+patterns = []
