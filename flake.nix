@@ -24,18 +24,27 @@
             buildInputs = [ pkgs.curl pkgs.openssl ];
           };
           deps = craneLib.buildDepsOnly common;
+          # The one git, ssh and gh cake's signed verbs may run: /nix/store paths fixed when cake is built, read with
+          # option_env! (never from PATH, ~/.nix-profile or the caller's environment), so nothing writable at run time
+          # chooses the tool. The binary carries the strings, so nix keeps the three in cake's closure. gh is nixpkgs'
+          # real gh, not a host's wrapper. Only on the packages, not on `deps`: a new nixpkgs moves them, not the deps.
+          tools = {
+            CAKE_GIT_BIN = "${pkgs.git}/bin/git";
+            CAKE_SSH_BIN = "${pkgs.openssh}/bin/ssh";
+            CAKE_GH_BIN = "${pkgs.gh}/bin/gh";
+          };
         in {
           inherit deps;
           # What a consumer runs: the `cake` binary alone, with no test run. Flakes that only call cake (the per-wip
           # flakes `cut` generates) take this one; `default` is the whole workspace, no tests either (see below).
           # It shares `deps`, so only the `cake` crate compiles on a new commit, and CI pushes it to the binary cache.
-          cli = craneLib.buildPackage (common // {
+          cli = craneLib.buildPackage (common // tools // {
             cargoArtifacts = deps;
             cargoExtraArgs = "-p cake --bin cake";
             doCheck = false;
             CAKE_BUILD_COMMIT = self.rev or "";
           });
-          default = craneLib.buildPackage (common // {
+          default = craneLib.buildPackage (common // tools // {
             cargoArtifacts = deps;
             # The commit `GET /healthz` reports (crates/cake/src/ui.rs `build_commit`): the sandbox has no git. Only here, not on
             # `deps`, so a new commit does not rebuild the dependencies. A dirty tree has no rev: empty, reported as null.
