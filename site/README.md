@@ -2,12 +2,12 @@
 
 `https://cake.place/` is meant to show the REAL cake shop, for `bdelanghe/cake` only: its cakes, slices, pull requests and states. No other repo or owner ever appears. Nothing is deployed yet.
 
-- `build-live.sh CAKE OUT`: reads `bdelanghe/cake` with a read-only `GH_TOKEN` (in CI, the workflow's own `GITHUB_TOKEN`: `contents: read`, `pull-requests: read`), writes the shop snapshot with `cake shop --repo bdelanghe/cake` (that reads one repo; it never lists the owner's other repos and never asks `/user`), checks the snapshot is exactly one public repo, runs `cake serve ui --public` on loopback and saves every page and asset into OUT. Links go to `github.com/bdelanghe/cake`, never a tailnet host.
+- `build-live.sh CAKE OUT`: reads `bdelanghe/cake` with a read-only `GH_TOKEN` (`contents: read`, `pull-requests: read`; no workflow runs it), writes the shop snapshot with `cake shop --repo bdelanghe/cake` (that reads one repo; it never lists the owner's other repos and never asks `/user`), checks the snapshot is exactly one public repo, runs `cake serve ui --public` on loopback and saves every page and asset into OUT. Links go to `github.com/bdelanghe/cake`, never a tailnet host.
 - `build.sh CAKE OUT`: the demo. A made-up bakery, `cake serve ui --demo` (no links at all to a diff), no GitHub. For tests and Storybook and the shape of the site.
 - `crawl.sh`: the crawl both use. A static host ignores a query string, so `/t/0?page=2` is saved as `/t/0/page-2` and `/?baker=x` as `/`.
 - `gate.sh`: the privacy gate, a scan of what ships. Demo mode: no tailnet address, private owner or tool, machine path, name or email. `--live DIR`: no tailnet address, no email, no machine path, no repo but `bdelanghe/cake`, no owner but bdelanghe, and no link to a host but github.com (cake.place and the SVG namespace too). A match fails the build. `--self-test` proves both modes.
 - `wrangler.jsonc`: Cloudflare Workers static assets for `cake.place`, serving `out/`.
-- `.github/workflows/site.yml`: on GitHub-hosted runners (the repo is public, so free), builds the demo and the live shop, runs both gates, uploads the live site as an artifact. Woken by events, never a timer: a push to main (every landing), a finished `check` run (a PR's CI moved; run from main, on main's code), and a pull request touching the site. It deploys nothing.
+- `.github/workflows/site.yml`: on GitHub-hosted runners (the repo is public, so free), builds the demo and runs its gate on a push to main (every landing). It does not run `build-live.sh`, uploads nothing and deploys nothing.
 
 ## Not done yet (needs Bobby, or a token an agent mints later)
 

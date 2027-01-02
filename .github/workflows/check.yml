@@ -1,34 +1,24 @@
 name: check
 # CI green is the merge gate. On a pull request four jobs run: `test`, static checks and the cake gates, `sign`,
 # the land signature's own tests, `standing`, the tests of the verbs that stand and push wips unattended, and `unit`,
-# the workspace tests (not required). On a wip push, `test` then `eat`. The nix build runs on main, after a merge, and
-# so does `unit` again.
+# the workspace tests (not required). The nix build runs on main, after a merge, and so does `unit` again.
 #
-# cake lands itself: every change goes on wip/bdelanghe, is cut by cake/live/pr.toml (the live
-# plan, which lives on the wip only: it is in its own fridge's `never`), and is baked, served and
-# landed by cake. Two gates:
-# - cake/self: a regression test over FIXED history (cake's history after the prototype, cut by
-#   crate, at the frozen wip 1e05949): the slices plus the fridge must rebuild that tree and
-#   cake/self/cake.lock must still match. After a change meant to move a slice tree, re-ice with:
-#     cake ice --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949 --now 1793232000
-# - cake/live: on wip/bdelanghe, the live plan must ice the wip as pushed, against origin/main:
-#   every hunk in exactly one slice or the fridge, no slice needing a later one. Its lock is
-#   written to the runner's temp dir (a lock inside the wip would name the commit that holds it).
-#   Slice branches and main carry no cake/live, so the step is skipped there.
+# The cake gate is cake/self: a regression test over FIXED history (cake's history after the prototype, cut by
+# crate, at the frozen wip 1e05949): the slices plus the fridge must rebuild that tree and
+# cake/self/cake.lock must still match. After a change meant to move a slice tree, re-ice with:
+#   cake ice --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949 --now 1793232000
 on:
   push:
-    branches: [ main, wip/bdelanghe ]
+    branches: [ main ]
   pull_request:
-  # `eat` starts this on each slice head it pushes (`--ref stack/<n>-<id>`), and the run is the pull request's checks:
-  # its check runs land on that head. A pull_request run from eat's own token waits for a person's approval.
+  # by hand, on any branch: the run's checks land on that branch's head
   workflow_dispatch:
 
 concurrency:
   group: check-${{ github.event.pull_request.number || github.ref }}
-  # A newer push to the wip cancels the older run, running or queued, so the newest wip head is the one that is eaten
-  # (sessions push the wip often; a run kept alive only delays it). main's runs are never cancelled: each merge's build counts.
-  # A newer dispatch on a slice head cancels the older one, as a newer push to a pull request does.
-  cancel-in-progress: ${{ github.event_name != 'push' || github.ref == 'refs/heads/wip/bdelanghe' }}
+  # A newer push to a pull request cancels the older run, and so does a newer dispatch on a branch. main's runs are
+  # never cancelled: each merge's build counts.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:
   contents: read
@@ -37,7 +27,7 @@ jobs:
   # THE MERGE GATE: fast static checks only, no test run and no nix build (Bobby, 2026-12-02: "the pr merge ci should
   # be fast and no build just static aganysis"). Named `test` because that is the context main's ruleset requires
   # (bdelanghe/infra github-admin/rulesets-cake.tf); renaming it would lock main. Type-check, the flake evaluates,
-  # and the cake gates. The gates need the cake binary, so `cargo run` makes an incremental debug build of the one
+  # and the cake gate. The gate needs the cake binary, so `cargo run` makes an incremental debug build of the one
   # crate (the runner keeps its target dir); that is the only compile here. `cargo fmt --check` is not a step yet:
   # 214 diffs in 20 files on 2026-12-02, so it needs one reformat slice first.
   # The tests run in `unit` below (on the pull request and again on main) and the nix build in `nix` (on main only);
@@ -56,7 +46,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       # The design checks: static, first, seconds. Each runs once its files are on the branch (the design system
-      # lands in its own slices), the way the cake/live step below runs only when a live plan is there.
+      # lands in its own slices).
       # oven-sh/setup-bun v2.2.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         if: hashFiles('design/gen-tokens.ts') != ''
@@ -74,7 +64,6 @@ jobs:
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       # Swatinem/rust-cache v2.9.3
-      # one key with `eat`, so eat restores the debug cake this job builds
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           shared-key: gate
@@ -87,11 +76,6 @@ jobs:
         run: >-
           cargo run --locked -q -p cake --
           ice --check --plan cake/self/pr.toml --lock cake/self/cake.lock --wip 1e05949
-      - name: cake ice (cake/live, the live wip plan)
-        if: hashFiles('cake/live/pr.toml') != ''
-        run: >-
-          cargo run --locked -q -p cake --
-          ice --plan cake/live/pr.toml --lock "$RUNNER_TEMP/cake-live.lock" --base origin/main --wip HEAD
 
   # The land signature's tests, on every pull request: the one part of cake whose tests must run BEFORE a merge,
   # because what they hold is the gate on landing itself (2026-12-08: #185 and #187 merged with no test run on the
@@ -158,15 +142,13 @@ jobs:
 
   # The workspace tests, on every pull request and on main after a merge. Not a required context: main's ruleset names
   # `test` only, so the merge gate stays the fast static one, but a pull request's new tests now run before the merge
-  # instead of first on main (2026-12-09: the cake shop PRs added tests that only compiled on their PRs). Off the wip
-  # (a wip push runs only `test` and `eat`, so the newest wip is eaten in minutes).
+  # instead of first on main (2026-12-09: the cake shop PRs added tests that only compiled on their PRs).
   #
   # Fast (2026-12-17, run 50130382792: `cargo test` 232 s on a full cache hit): ~72 s compiling the workspace crates
   # (the cache holds only the dependencies) and ~159 s running about 60 test binaries one after another. nextest runs
   # every test of every binary in parallel; line tables instead of full debug info cut codegen and linking of the
   # test binaries. Doc-tests are not nextest's, so `cargo test --doc` runs them after: every test still runs.
   unit:
-    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -195,7 +177,7 @@ jobs:
       - name: cargo test --doc (the doc-tests nextest does not run)
         run: cargo test --doc --workspace --all-features --locked
 
-  # On main after a merge only, never on a pull request or the wip. A red build here shows on main before
+  # On main after a merge only, never on a pull request. A red build here shows on main before
   # bdelanghe/home's cake pin moves to it; the pin bump must wait for this job to pass on its commit.
   #
   # The flake's package, built the way bdelanghe/home builds it. The package runs no tests (flake.nix `doCheck = false`):
@@ -249,93 +231,6 @@ jobs:
           jq -e '[.entries | keys[] | select(startswith("components-"))] | length > 0' result-design/index.json
           jq -e '[.entries | keys[] | select(startswith("docs-"))] | length > 0' result-design/index.json
           test ! -e result-design/project.json
-
-  # cake eats its own wip (Bobby, 2026-12-01: "make sure cake is always caking"). After the static gate passes on a push
-  # to wip/bdelanghe, one `cake watch` pass over this checkout: ice the live plan, bake one commit per slice, push the
-  # stack/* branches with a lease, `cake serve pr --update` through gh. No second pipeline: watch is the verb the
-  # serving host runs (crates/cake/src/watch.rs); this job only gives it a checkout, a token and an empty state dir.
-  #
-  # READY, and no auto-merge, until PR fields are derived (Bobby, 2026-12-12: no drafts; every PR opens ready). Today a
-  # slice's PR title and body come from the plan's hand-typed title, outcome and prose; Bobby's rule (2026-12-02) is that
-  # every PR field is derived from the slice's qualifier records and selectors. The job pins nothing: `cake land` lands
-  # only pinned, green slices, and this job never runs it, so ready here is not landed. Arming auto-merge is the next stage.
-  #
-  # The token: the run's own GITHUB_TOKEN, contents, pull-requests and actions write, for this job only and only on a
-  # push to the wip (Bobby's own pushes; a pull_request run never reaches this job). Known limits of that token: the
-  # pull_request runs its pushes raise wait for a person's approval (GitHub, 2026: its bot is no collaborator), so
-  # `check` would not report on the slice PRs; and it cannot push a branch whose commits change .github/workflows/.
-  # So the last step starts check, baseline and site by workflow_dispatch on each slice head the pass moved: a
-  # dispatch from this token runs at once, and its check runs land on that head, which is the pull request's.
-  #
-  # LIGHT: no nix build of cake and no test run (Bobby, 2026-12-02: "fast, no build"). cake is the debug build `test`
-  # just made through `cargo run` (the same rust-cache key, so an incremental build), and gh is the image's.
-  eat:
-    needs: [ test ]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/wip/bdelanghe'
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      pull-requests: write
-      actions: write
-    steps:
-      # actions/checkout v7.0.1; the whole history (the plan's base and the wip), and the token kept for `git push`
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          fetch-depth: 0
-          persist-credentials: true
-      - name: a live plan is on this wip
-        id: plan
-        run: |
-          if [ -f cake/live/pr.toml ]; then echo "found=yes" >> "$GITHUB_OUTPUT"; else echo "no cake/live/pr.toml on this wip: nothing to eat"; fi
-      # bake also needs cargo (`cargo metadata --offline`, over the registry the cache restores)
-      - if: steps.plan.outputs.found == 'yes'
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      # Swatinem/rust-cache v2.9.3
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        if: steps.plan.outputs.found == 'yes'
-        with:
-          shared-key: gate
-          save-if: false
-      - name: cake (debug, the build `test` made)
-        if: steps.plan.outputs.found == 'yes'
-        run: |
-          cargo build --locked -q -p cake
-          mkdir -p "$RUNNER_TEMP/cake/bin" && cp target/debug/cake "$RUNNER_TEMP/cake/bin/cake"
-      - name: the plan, as the wip has it
-        if: steps.plan.outputs.found == 'yes'
-        run: |
-          mkdir -p "$RUNNER_TEMP/eat/state"
-          cp cake/live/pr.toml "$RUNNER_TEMP/eat/plan.toml"
-          printf '[[wip]]\nrepo = "%s"\nclone = "%s"\nbranch = "%s"\ndir = "%s"\n' \
-            "$GITHUB_REPOSITORY" "$GITHUB_WORKSPACE" "$GITHUB_REF_NAME" "$RUNNER_TEMP/eat" > "$RUNNER_TEMP/eat/targets.toml"
-          git ls-remote origin 'refs/heads/stack/*' | sort > "$RUNNER_TEMP/eat/heads-before"
-      - name: cake watch (ice, bake, push stack/*, serve pr --update; no --land)
-        if: steps.plan.outputs.found == 'yes'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          out=$("$RUNNER_TEMP/cake/bin/cake" watch --targets "$RUNNER_TEMP/eat/targets.toml" --state "$RUNNER_TEMP/eat/state")
-          printf '%s\n' "$out"
-          printf '%s\n' "$out" | grep -qE '^(served|unchanged) ' || { echo "cake watch did not serve this wip"; exit 1; }
-      # Each slice head this pass moved gets its checks: check, baseline and site, started on that branch, so they
-      # run its own workflow files and report on its head. Also after a failed watch, for the heads it did push. A
-      # head whose workflows take no dispatch yet (one cut before this step landed) is a warning, not a failure.
-      - name: start the checks on each slice head this pass moved
-        if: ${{ !cancelled() && steps.plan.outputs.found == 'yes' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          [ -f "$RUNNER_TEMP/eat/heads-before" ] || { echo "no heads were read before the pass: nothing to start"; exit 0; }
-          git ls-remote origin 'refs/heads/stack/*' | sort > "$RUNNER_TEMP/eat/heads-after"
-          comm -13 "$RUNNER_TEMP/eat/heads-before" "$RUNNER_TEMP/eat/heads-after" | while read -r sha ref; do
-            branch=${ref#refs/heads/}
-            for w in check.yml baseline.yml site.yml; do
-              gh workflow run "$w" -R "$GITHUB_REPOSITORY" --ref "$branch" \
-                || echo "::warning::$w did not start on $branch ($sha)"
-            done
-            echo "checks started on $branch at $sha"
-          done
 
   # The design system's checks, on every pull request, beside `test` rather than in it: `test` stays the fast static
   # gate, and these need bun, a debug cake, Storybook's pinned axe-core and the image's Chrome. Like `standing`, not a
